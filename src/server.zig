@@ -2,9 +2,8 @@
 //! Zero external dependencies, pure Zig standard library HTTP parsing.
 //!
 //! Features:
-//! - Thread-pooled concurrent HTTP connection dispatch (`std.Thread`).
-//! - Keep-alive connection reuse and pipelined header parsing.
-//! - Context caching across requests via `Gen.runPrompt` prefix reuse.
+//! - Sequential HTTP/1.1 request handling with `Connection: close`.
+//! - Context prefix reuse across requests via `Gen.runPrompt`.
 //! - Supports SSE streaming (`/v1/chat/completions`), discovery endpoints (`/v1/models`, `/props`),
 //!   and OpenAI Responses API (`/v1/responses`).
 //! - UTF-8 safe stream decoding across chunk boundaries.
@@ -12,14 +11,17 @@
 const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
+const platform = @import("platform.zig");
 const gen_mod = @import("gen.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const chat_mod = @import("chat.zig");
 
 pub const ServerConfig = struct {
+    host: []const u8 = "0.0.0.0",
     port: u16 = 8080,
     model_id: []const u8 = "zinfer",
     no_think: bool = false,
+    timeout_sec: u32 = 30,
 };
 
 const max_header_bytes: usize = 64 * 1024;
@@ -62,19 +64,21 @@ pub fn run(
     g: *gen_mod.Gen,
     cfg: ServerConfig,
 ) !void {
-    const addr = try Io.net.IpAddress.parseIp4("0.0.0.0", cfg.port);
+    const addr = try Io.net.IpAddress.parseIp4(cfg.host, cfg.port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
     std.debug.print(
-        \\  zinfer HTTP server listening on http://0.0.0.0:{d}
+        \\  zinfer HTTP server listening on http://{s}:{d}
         \\  endpoints:
         \\    POST /v1/chat/completions  (OpenAI-compatible)
+        \\    POST /v1/completions       (OpenAI Completions API)
         \\    POST /v1/responses         (OpenAI Responses API)
         \\    GET  /v1/models            (Models list)
         \\    GET  /props                (llama.cpp server properties)
+        \\    GET  /health               (Health check)
         \\
-    , .{cfg.port});
+    , .{ cfg.host, cfg.port });
 
     while (true) {
         var stream = listener.accept(io) catch |err| {
@@ -82,6 +86,7 @@ pub fn run(
             continue;
         };
         defer stream.close(io);
+        platform.setSocketTimeouts(stream.socket.handle, cfg.timeout_sec, cfg.timeout_sec);
 
         handleConnection(gpa, io, &stream, g, cfg) catch |err| {
             if (err != error.BrokenPipe and err != error.ConnectionResetByPeer and err != error.EndOfStream and err != error.ConnectionAborted and err != error.WriteFailed) {
@@ -89,6 +94,18 @@ pub fn run(
             }
         };
     }
+}
+
+fn sendJsonOk(w: *Io.Writer, body: []const u8) !void {
+    try w.print(
+        "HTTP/1.1 200 OK\r\n" ++
+            "Content-Type: application/json\r\n" ++
+            "Content-Length: {d}\r\n" ++
+            "Access-Control-Allow-Origin: *\r\n" ++
+            "Connection: close\r\n\r\n{s}",
+        .{ body.len, body },
+    );
+    try w.flush();
 }
 
 fn handleConnection(
@@ -205,17 +222,7 @@ fn handleConnection(
         try body_alloc.writer.writeAll(json_prefix);
         try writeJsonEscaped(&body_alloc.writer, cfg.model_id);
         try body_alloc.writer.print("\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"zinfer\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ g.st.ctx, g.st.model.cfg.ctx_train });
-        const body = body_alloc.writer.buffered();
-
-        try writer.interface.print(
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: application/json\r\n" ++
-                "Content-Length: {d}\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n" ++
-                "Connection: close\r\n\r\n{s}",
-            .{ body.len, body },
-        );
-        try writer.interface.flush();
+        try sendJsonOk(&writer.interface, body_alloc.writer.buffered());
         return;
     }
 
@@ -226,20 +233,24 @@ fn handleConnection(
         ;
         var body_buf: [512]u8 = undefined;
         const body = try std.fmt.bufPrint(&body_buf, json_fmt, .{g.st.ctx});
-
-        try writer.interface.print(
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: application/json\r\n" ++
-                "Content-Length: {d}\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n" ++
-                "Connection: close\r\n\r\n{s}",
-            .{ body.len, body },
-        );
-        try writer.interface.flush();
+        try sendJsonOk(&writer.interface, body);
         return;
     }
 
-    // 3. POST /v1/chat/completions, /chat/completions, or /v1/responses
+    // 3. GET /health
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/health")) {
+        try sendJsonOk(&writer.interface, "{\"status\":\"ok\"}");
+        return;
+    }
+
+    // 4. POST /v1/completions or /completions
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/completions") or std.mem.eql(u8, path, "/completions"))) {
+        const body = req[bs .. bs + cl];
+        try handleTextCompletion(gpa, &writer.interface, body, g);
+        return;
+    }
+
+    // 5. POST /v1/chat/completions, /chat/completions, or /v1/responses
     if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/chat/completions") or
         std.mem.eql(u8, path, "/chat/completions") or
         std.mem.eql(u8, path, "/v1/responses") or
@@ -305,69 +316,37 @@ fn writeJsonEscaped(w: *Io.Writer, str: []const u8) !void {
     }
 }
 
+const SseKind = enum { chat, responses, completions };
+
 /// Gen.run sink streaming each token as one SSE delta event.
-/// Buffers incomplete UTF-8 bytes to ensure valid UTF-8 in every SSE chunk.
+/// Delegates incomplete UTF-8 buffering to `gen_mod.Utf8StreamBuf`.
 const SseSink = struct {
     w: *Io.Writer,
-    responses: bool,
-    utf8_buf: [4]u8 = undefined,
-    utf8_len: u8 = 0,
+    kind: SseKind,
+    utf8: gen_mod.Utf8StreamBuf = .{},
 
     pub fn emit(s: *SseSink, bytes: []const u8) !void {
-        var i: usize = 0;
-        while (i < bytes.len) {
-            if (s.utf8_len > 0) {
-                s.utf8_buf[s.utf8_len] = bytes[i];
-                s.utf8_len += 1;
-                i += 1;
-                const needed = std.unicode.utf8ByteSequenceLength(s.utf8_buf[0]) catch {
-                    try s.emitChunk(s.utf8_buf[0..1]);
-                    s.utf8_len = 0;
-                    continue;
-                };
-                if (s.utf8_len >= needed) {
-                    try s.emitChunk(s.utf8_buf[0..needed]);
-                    s.utf8_len = 0;
-                }
-                continue;
-            }
-
-            const b = bytes[i];
-            const needed = std.unicode.utf8ByteSequenceLength(b) catch 1;
-            if (i + needed <= bytes.len) {
-                var end = i + needed;
-                while (end < bytes.len) {
-                    const next_needed = std.unicode.utf8ByteSequenceLength(bytes[end]) catch 1;
-                    if (end + next_needed <= bytes.len) {
-                        end += next_needed;
-                    } else break;
-                }
-                try s.emitChunk(bytes[i..end]);
-                i = end;
-            } else {
-                const avail = bytes.len - i;
-                @memcpy(s.utf8_buf[0..avail], bytes[i..]);
-                s.utf8_len = @intCast(avail);
-                break;
-            }
-        }
+        try s.utf8.feed(bytes, s, emitChunk);
     }
 
     pub fn flushPending(s: *SseSink) !void {
-        if (s.utf8_len > 0) {
-            try s.emitChunk(s.utf8_buf[0..s.utf8_len]);
-            s.utf8_len = 0;
-        }
+        try s.utf8.flush(s, emitChunk);
     }
 
     fn emitChunk(s: *SseSink, bytes: []const u8) !void {
         if (bytes.len == 0) return;
-        try s.w.writeAll(if (s.responses)
-            "data: {\"type\":\"response.output_text.delta\",\"delta\":\""
-        else
-            "data: {\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+        const prefix = switch (s.kind) {
+            .responses => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"",
+            .chat => "data: {\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
+            .completions => "data: {\"id\":\"cmpl-zinfer\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"",
+        };
+        const suffix = switch (s.kind) {
+            .responses => "\"}\n\n",
+            .chat, .completions => "\"},\"finish_reason\":null}]}\n\n",
+        };
+        try s.w.writeAll(prefix);
         try writeJsonEscaped(s.w, bytes);
-        try s.w.writeAll(if (s.responses) "\"}\n\n" else "\"},\"finish_reason\":null}]}\n\n");
+        try s.w.writeAll(suffix);
         try s.w.flush();
     }
 };
@@ -407,6 +386,323 @@ fn jsonFloat(v: std.json.Value) ?f32 {
     return if (std.math.isFinite(f)) f else null;
 }
 
+pub fn parseStopSeqs(obj: std.json.ObjectMap, buf: *[gen_mod.max_stop_seqs][]const u8) []const []const u8 {
+    const sv = obj.get("stop") orelse return &.{};
+    switch (sv) {
+        .string => |s| {
+            if (s.len == 0) return &.{};
+            buf[0] = s;
+            return buf[0..1];
+        },
+        .array => |arr| {
+            var count: usize = 0;
+            for (arr.items) |item| {
+                if (count >= gen_mod.max_stop_seqs) break;
+                if (item == .string and item.string.len > 0) {
+                    buf[count] = item.string;
+                    count += 1;
+                }
+            }
+            return buf[0..count];
+        },
+        else => return &.{},
+    }
+}
+
+const RequestOpts = struct {
+    stream: bool,
+    max_tokens: usize,
+};
+
+fn applyRequestOptions(
+    w: *Io.Writer,
+    obj: std.json.ObjectMap,
+    g: *gen_mod.Gen,
+    stop_buf: *[gen_mod.max_stop_seqs][]const u8,
+) !?RequestOpts {
+    var stream_mode = false;
+    if (obj.get("stream")) |sv| {
+        if (sv == .bool) stream_mode = sv.bool;
+    }
+
+    var max_tokens: usize = 1024;
+    if (obj.get("max_tokens")) |mt| {
+        if (mt == .integer and mt.integer > 0) {
+            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
+        }
+    } else if (obj.get("max_output_tokens")) |mt| {
+        if (mt == .integer and mt.integer > 0) {
+            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
+        }
+    }
+
+    if (obj.get("draft") orelse obj.get("lookup")) |dv| {
+        if (dv == .integer and dv.integer >= 0) {
+            if (std.math.cast(usize, dv.integer)) |v| g.draft_k = v;
+        }
+    }
+    if (obj.get("temperature")) |tv| {
+        if (jsonFloat(tv)) |v| if (v >= 0.0) {
+            g.smp.p.temp = v;
+        };
+    }
+    if (obj.get("top_p")) |pv| {
+        if (jsonFloat(pv)) |v| if (v > 0.0 and v <= 1.0) {
+            g.smp.p.top_p = v;
+        };
+    }
+    if (obj.get("top_k")) |kv| {
+        if (kv == .integer and kv.integer >= 0) {
+            if (std.math.cast(usize, kv.integer)) |v| g.smp.p.top_k = v;
+        }
+    }
+    if (obj.get("min_p")) |mp| {
+        if (jsonFloat(mp)) |v| if (v >= 0.0 and v <= 1.0) {
+            g.smp.p.min_p = v;
+        };
+    }
+    if (obj.get("repeat_penalty")) |rp| {
+        const v = jsonFloat(rp) orelse {
+            try sendHttpError(w, 400, "invalid repeat_penalty");
+            return null;
+        };
+        if (!(v > 0.0)) {
+            try sendHttpError(w, 400, "repeat_penalty must be > 0");
+            return null;
+        }
+        g.smp.p.repeat_penalty = v;
+    }
+    if (obj.get("dry_multiplier")) |dm| {
+        if (jsonFloat(dm)) |v| if (v >= 0.0) {
+            g.smp.p.dry_multiplier = v;
+        };
+    }
+    if (obj.get("dry_base")) |db| {
+        if (jsonFloat(db)) |v| if (v >= 1.0) {
+            g.smp.p.dry_base = v;
+        };
+    }
+    if (obj.get("dry_allowed_length")) |dl| {
+        if (dl == .integer and dl.integer >= 0) {
+            if (std.math.cast(usize, dl.integer)) |v| g.smp.p.dry_allowed_length = v;
+        }
+    }
+    if (obj.get("dry_range")) |dr| {
+        if (dr == .integer and dr.integer >= 0) {
+            if (std.math.cast(usize, dr.integer)) |v| g.smp.p.dry_range = v;
+        }
+    }
+    if (obj.get("xtc_probability") orelse obj.get("xtc_p")) |xp| {
+        if (jsonFloat(xp)) |v| if (v >= 0.0 and v <= 1.0) {
+            g.smp.p.xtc_probability = v;
+        };
+    }
+    if (obj.get("xtc_threshold") orelse obj.get("xtc_t")) |xt| {
+        if (jsonFloat(xt)) |v| if (v > 0.0 and v <= 0.5) {
+            g.smp.p.xtc_threshold = v;
+        };
+    }
+    if (obj.get("xtc_min_keep")) |mk| {
+        if (mk == .integer and mk.integer >= 1) {
+            if (std.math.cast(usize, mk.integer)) |v| g.smp.p.xtc_min_keep = v;
+        }
+    }
+    if (obj.get("seed")) |sd| {
+        if (sd == .integer and sd.integer >= 0) g.smp.rng = .init(@intCast(sd.integer));
+    }
+
+    g.stop_seqs = parseStopSeqs(obj, stop_buf);
+
+    g.json_validator = null;
+    if (obj.get("response_format")) |rf| {
+        if (rf == .object) {
+            if (rf.object.get("type")) |t_val| {
+                if (t_val == .string) {
+                    if (std.mem.eql(u8, t_val.string, "json_object")) {
+                        g.json_validator = gen_mod.grammar_mod.JsonValidator.initObjectOnly();
+                    } else if (std.mem.eql(u8, t_val.string, "json_any")) {
+                        g.json_validator = gen_mod.grammar_mod.JsonValidator.initAny();
+                    } else if (std.mem.eql(u8, t_val.string, "json_schema")) {
+                        try sendHttpError(w, 400, "custom json_schema is not supported; use response_format: {\"type\": \"json_object\"} or \"json_any\"");
+                        return null;
+                    }
+                }
+            }
+        }
+    }
+
+    return .{ .stream = stream_mode, .max_tokens = max_tokens };
+}
+
+fn runEndpoint(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    g: *gen_mod.Gen,
+    prompt_text: []const u8,
+    opts: RequestOpts,
+    kind: SseKind,
+) !void {
+    const tok = g.tok;
+    var tokens: std.ArrayList(u32) = .empty;
+    defer tokens.deinit(gpa);
+    try tok.encode(gpa, prompt_text, true, true, &tokens);
+
+    if (tokens.items.len == 0) {
+        try sendHttpError(w, 400, "prompt produced no tokens");
+        return;
+    }
+
+    if (tokens.items.len >= g.st.ctx) {
+        try sendHttpError(w, 400, "prompt exceeds model context length");
+        return;
+    }
+
+    // The prefix shared with the previous request stays in the cache.
+    g.stats = .{};
+
+    if (opts.stream) {
+        try w.writeAll(
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: text/event-stream; charset=utf-8\r\n" ++
+                "Cache-Control: no-cache\r\n" ++
+                "Connection: close\r\n" ++
+                "Access-Control-Allow-Origin: *\r\n\r\n",
+        );
+        switch (kind) {
+            .responses => {
+                try w.writeAll("data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n");
+                try w.writeAll("data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+            },
+            .chat => {
+                try w.writeAll("data: {\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+            },
+            .completions => {},
+        }
+        try w.flush();
+
+        var sink: SseSink = .{ .w = w, .kind = kind };
+        var finish_reason: []const u8 = "stop";
+        const eog = g.runPrompt(tokens.items, opts.max_tokens, &sink) catch |e| switch (e) {
+            error.ContextFull => blk: {
+                finish_reason = "length";
+                break :blk null;
+            },
+            else => return e,
+        };
+        if (eog == null and !g.stopped_by_seq) finish_reason = "length";
+        try sink.flushPending();
+
+        switch (kind) {
+            .responses => try w.writeAll("data: {\"type\":\"response.completed\"}\n\n"),
+            .chat => try w.print("data: {{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason}),
+            .completions => try w.print("data: {{\"id\":\"cmpl-zinfer\",\"object\":\"text_completion\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason}),
+        }
+        try w.writeAll("data: [DONE]\n\n");
+        try w.flush();
+    } else {
+        var resp_text: std.ArrayList(u8) = .empty;
+        defer resp_text.deinit(gpa);
+        var finish_reason: []const u8 = "stop";
+        const eog = g.runPrompt(tokens.items, opts.max_tokens, BufSink{ .gpa = gpa, .buf = &resp_text }) catch |e| switch (e) {
+            error.ContextFull => blk: {
+                finish_reason = "length";
+                break :blk null;
+            },
+            else => {
+                try sendHttpError(w, 500, "generation failed");
+                return;
+            },
+        };
+        if (eog == null and !g.stopped_by_seq) finish_reason = "length";
+
+        var resp_alloc: Io.Writer.Allocating = .init(gpa);
+        defer resp_alloc.deinit();
+        switch (kind) {
+            .responses => {
+                try resp_alloc.writer.writeAll(
+                    "{\"id\":\"resp-zinfer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"",
+                );
+                try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
+                try resp_alloc.writer.writeAll("\"}]}],\"usage\":{\"input_tokens\":");
+                try resp_alloc.writer.print(
+                    "{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}",
+                    .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
+                );
+            },
+            .chat => {
+                try resp_alloc.writer.writeAll(
+                    "{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
+                );
+                try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
+                try resp_alloc.writer.writeAll("\"},\"finish_reason\":\"");
+                try resp_alloc.writer.writeAll(finish_reason);
+                try resp_alloc.writer.writeAll("\"}],\"usage\":{\"prompt_tokens\":");
+                try resp_alloc.writer.print(
+                    "{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+                    .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
+                );
+            },
+            .completions => {
+                try resp_alloc.writer.writeAll(
+                    "{\"id\":\"cmpl-zinfer\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"",
+                );
+                try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
+                try resp_alloc.writer.writeAll("\",\"finish_reason\":\"");
+                try resp_alloc.writer.writeAll(finish_reason);
+                try resp_alloc.writer.writeAll("\"}],\"usage\":{\"prompt_tokens\":");
+                try resp_alloc.writer.print(
+                    "{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+                    .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
+                );
+            },
+        }
+        try sendJsonOk(w, resp_alloc.writer.buffered());
+    }
+    g.report();
+}
+
+fn handleTextCompletion(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    body: []const u8,
+    g: *gen_mod.Gen,
+) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch |err| {
+        std.debug.print("JSON parse error: {s}\n", .{@errorName(err)});
+        try sendHttpError(w, 400, "invalid JSON payload");
+        return;
+    };
+    defer parsed.deinit();
+
+    const root = parsed.value;
+    if (root != .object) {
+        try sendHttpError(w, 400, "expected JSON object in request body");
+        return;
+    }
+
+    const orig_params = g.smp.p;
+    defer g.smp.p = orig_params;
+    const orig_draft_k = g.draft_k;
+    defer g.draft_k = orig_draft_k;
+    const orig_rng = g.smp.rng;
+    defer g.smp.rng = orig_rng;
+    defer g.json_validator = null;
+    defer g.stop_seqs = &.{};
+
+    var stop_buf: [gen_mod.max_stop_seqs][]const u8 = undefined;
+    const opts = (try applyRequestOptions(w, root.object, g, &stop_buf)) orelse return;
+
+    const prompt_val = root.object.get("prompt") orelse {
+        try sendHttpError(w, 400, "missing required field 'prompt'");
+        return;
+    };
+    if (prompt_val != .string) {
+        try sendHttpError(w, 400, "field 'prompt' must be a string");
+        return;
+    }
+    try runEndpoint(gpa, w, g, prompt_val.string, opts, .completions);
+}
+
 fn handleChatCompletion(
     gpa: std.mem.Allocator,
     w: *Io.Writer,
@@ -429,126 +725,17 @@ fn handleChatCompletion(
         return;
     }
 
-    var stream_mode = false; // Default is non-streaming (OpenAI standard)
-    if (root.object.get("stream")) |sv| {
-        if (sv == .bool) stream_mode = sv.bool;
-    }
-
-    var max_tokens: usize = 1024;
-    if (root.object.get("max_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) {
-            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
-        }
-    } else if (root.object.get("max_output_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) {
-            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
-        }
-    }
-
-    // Apply request-level sampling parameters with restoration on exit
     const orig_params = g.smp.p;
     defer g.smp.p = orig_params;
     const orig_draft_k = g.draft_k;
     defer g.draft_k = orig_draft_k;
     const orig_rng = g.smp.rng;
     defer g.smp.rng = orig_rng;
-
-    if (root.object.get("draft") orelse root.object.get("lookup")) |dv| {
-        if (dv == .integer and dv.integer >= 0) {
-            if (std.math.cast(usize, dv.integer)) |v| g.draft_k = v;
-        }
-    }
-    if (root.object.get("temperature")) |tv| {
-        if (jsonFloat(tv)) |v| if (v >= 0.0) {
-            g.smp.p.temp = v;
-        };
-    }
-    if (root.object.get("top_p")) |pv| {
-        if (jsonFloat(pv)) |v| if (v > 0.0 and v <= 1.0) {
-            g.smp.p.top_p = v;
-        };
-    }
-    if (root.object.get("top_k")) |kv| {
-        if (kv == .integer and kv.integer >= 0) {
-            if (std.math.cast(usize, kv.integer)) |v| g.smp.p.top_k = v;
-        }
-    }
-    if (root.object.get("min_p")) |mp| {
-        if (jsonFloat(mp)) |v| if (v >= 0.0 and v <= 1.0) {
-            g.smp.p.min_p = v;
-        };
-    }
-    if (root.object.get("repeat_penalty")) |rp| {
-        const v = jsonFloat(rp) orelse {
-            try sendHttpError(w, 400, "invalid repeat_penalty");
-            return;
-        };
-        if (!(v > 0.0)) {
-            try sendHttpError(w, 400, "repeat_penalty must be > 0");
-            return;
-        }
-        g.smp.p.repeat_penalty = v;
-    }
-    if (root.object.get("dry_multiplier")) |dm| {
-        if (jsonFloat(dm)) |v| if (v >= 0.0) {
-            g.smp.p.dry_multiplier = v;
-        };
-    }
-    if (root.object.get("dry_base")) |db| {
-        if (jsonFloat(db)) |v| if (v >= 1.0) {
-            g.smp.p.dry_base = v;
-        };
-    }
-    if (root.object.get("dry_allowed_length")) |dl| {
-        if (dl == .integer and dl.integer >= 0) {
-            if (std.math.cast(usize, dl.integer)) |v| g.smp.p.dry_allowed_length = v;
-        }
-    }
-    if (root.object.get("dry_range")) |dr| {
-        if (dr == .integer and dr.integer >= 0) {
-            if (std.math.cast(usize, dr.integer)) |v| g.smp.p.dry_range = v;
-        }
-    }
-    if (root.object.get("xtc_probability") orelse root.object.get("xtc_p")) |xp| {
-        if (jsonFloat(xp)) |v| if (v >= 0.0 and v <= 1.0) {
-            g.smp.p.xtc_probability = v;
-        };
-    }
-    if (root.object.get("xtc_threshold") orelse root.object.get("xtc_t")) |xt| {
-        if (jsonFloat(xt)) |v| if (v > 0.0 and v <= 0.5) {
-            g.smp.p.xtc_threshold = v;
-        };
-    }
-    if (root.object.get("xtc_min_keep")) |mk| {
-        if (mk == .integer and mk.integer >= 1) {
-            if (std.math.cast(usize, mk.integer)) |v| g.smp.p.xtc_min_keep = v;
-        }
-    }
-    if (root.object.get("seed")) |sd| {
-        if (sd == .integer and sd.integer >= 0) g.smp.rng = .init(@intCast(sd.integer));
-    }
-
-    var json_mode = false;
-    if (root.object.get("response_format")) |rf| {
-        if (rf == .object) {
-            if (rf.object.get("type")) |t_val| {
-                if (t_val == .string) {
-                    if (std.mem.eql(u8, t_val.string, "json_object")) {
-                        json_mode = true;
-                    } else if (std.mem.eql(u8, t_val.string, "json_schema")) {
-                        try sendHttpError(w, 400, "custom json_schema is not supported; use response_format: {\"type\": \"json_object\"}");
-                        return;
-                    }
-                }
-            }
-        }
-    }
-    if (json_mode) {
-        g.json_validator = gen_mod.grammar_mod.JsonValidator.initObjectOnly();
-    } else {
-        g.json_validator = null;
-    }
     defer g.json_validator = null;
+    defer g.stop_seqs = &.{};
+
+    var stop_buf: [gen_mod.max_stop_seqs][]const u8 = undefined;
+    const opts = (try applyRequestOptions(w, root.object, g, &stop_buf)) orelse return;
 
     var prompt_text: std.ArrayList(u8) = .empty;
     defer prompt_text.deinit(gpa);
@@ -604,112 +791,7 @@ fn handleChatCompletion(
     }
     try chat.assistantHeader(chat_mod.hasThinkSwitch(tok, g.st.model.file.getString("tokenizer.chat_template")), cfg.no_think);
 
-    // Tokenize
-    var tokens: std.ArrayList(u32) = .empty;
-    defer tokens.deinit(gpa);
-    try tok.encode(gpa, prompt_text.items, true, true, &tokens);
-
-    if (tokens.items.len == 0) {
-        try sendHttpError(w, 400, "prompt produced no tokens");
-        return;
-    }
-
-    if (tokens.items.len >= g.st.ctx) {
-        try sendHttpError(w, 400, "prompt exceeds model context length");
-        return;
-    }
-
-    // The prefix shared with the previous request stays in the cache.
-    g.stats = .{};
-
-    if (stream_mode) {
-        try w.writeAll(
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: text/event-stream; charset=utf-8\r\n" ++
-                "Cache-Control: no-cache\r\n" ++
-                "Connection: close\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n\r\n",
-        );
-        if (is_responses_api) {
-            try w.writeAll("data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n");
-            try w.writeAll("data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
-        } else {
-            try w.writeAll("data: {\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
-        }
-        try w.flush();
-
-        var sink: SseSink = .{ .w = w, .responses = is_responses_api };
-        var finish_reason: []const u8 = "stop";
-        const eog = g.runPrompt(tokens.items, max_tokens, &sink) catch |e| switch (e) {
-            error.ContextFull => blk: {
-                finish_reason = "length";
-                break :blk null;
-            },
-            else => return e,
-        };
-        if (eog == null) finish_reason = "length";
-        try sink.flushPending();
-
-        if (is_responses_api) {
-            try w.writeAll("data: {\"type\":\"response.completed\"}\n\n");
-        } else {
-            try w.print("data: {{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason});
-        }
-        try w.writeAll("data: [DONE]\n\n");
-        try w.flush();
-    } else {
-        var resp_text: std.ArrayList(u8) = .empty;
-        defer resp_text.deinit(gpa);
-        var finish_reason: []const u8 = "stop";
-        const eog = g.runPrompt(tokens.items, max_tokens, BufSink{ .gpa = gpa, .buf = &resp_text }) catch |e| switch (e) {
-            error.ContextFull => blk: {
-                finish_reason = "length";
-                break :blk null;
-            },
-            else => {
-                try sendHttpError(w, 500, "generation failed");
-                return;
-            },
-        };
-        if (eog == null) finish_reason = "length";
-
-        var resp_alloc: Io.Writer.Allocating = .init(gpa);
-        defer resp_alloc.deinit();
-        if (is_responses_api) {
-            try resp_alloc.writer.writeAll(
-                "{\"id\":\"resp-zinfer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"",
-            );
-            try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
-            try resp_alloc.writer.writeAll("\"}]}],\"usage\":{\"input_tokens\":");
-            try resp_alloc.writer.print(
-                "{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}",
-                .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
-            );
-        } else {
-            try resp_alloc.writer.writeAll(
-                "{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
-            );
-            try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
-            try resp_alloc.writer.writeAll("\"},\"finish_reason\":\"");
-            try resp_alloc.writer.writeAll(finish_reason);
-            try resp_alloc.writer.writeAll("\"}],\"usage\":{\"prompt_tokens\":");
-            try resp_alloc.writer.print(
-                "{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
-                .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
-            );
-        }
-        const json_body = resp_alloc.writer.buffered();
-        try w.print(
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: application/json\r\n" ++
-                "Content-Length: {d}\r\n" ++
-                "Access-Control-Allow-Origin: *\r\n" ++
-                "Connection: close\r\n\r\n{s}",
-            .{ json_body.len, json_body },
-        );
-        try w.flush();
-    }
-    g.report();
+    try runEndpoint(gpa, w, g, prompt_text.items, opts, if (is_responses_api) .responses else .chat);
 }
 
 test "parseHttpHeaders validates Content-Length and Transfer-Encoding" {
@@ -723,4 +805,62 @@ test "parseHttpHeaders validates Content-Length and Transfer-Encoding" {
     try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: \r\n\r\n"));
     try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"));
     try std.testing.expectError(error.NotImplemented, parseHttpHeaders("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"));
+}
+
+test "writeJsonEscaped escapes quotes, backslashes, and control characters" {
+    const gpa = std.testing.allocator;
+    var alloc_w: Io.Writer.Allocating = .init(gpa);
+    defer alloc_w.deinit();
+
+    try writeJsonEscaped(&alloc_w.writer, "a\"b\\c\n\r\t\x08\x0c\x01");
+    try std.testing.expectEqualStrings("a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001", alloc_w.writer.buffered());
+}
+
+test "SseSink emits intact multi-byte UTF-8 across chunk splits" {
+    const gpa = std.testing.allocator;
+    var alloc_w: Io.Writer.Allocating = .init(gpa);
+    defer alloc_w.deinit();
+
+    var sink: SseSink = .{ .w = &alloc_w.writer, .kind = .chat };
+    const text = "Привіт🚀";
+    try sink.emit(text[0..1]);
+    try sink.emit(text[1..5]);
+    try sink.emit(text[5..13]);
+    try sink.emit(text[13..]);
+    try sink.flushPending();
+
+    const out = alloc_w.writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"content\":\"П\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\"content\":\"🚀\"") != null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+}
+
+test "extractTextContent and parseStopSeqs handle strings and arrays" {
+    const gpa = std.testing.allocator;
+
+    const json_str =
+        \\{"stop":["END","STOP","3","4","5","6","7","8","9"],"content":[{"type":"text","text":"Hello "},{"type":"image_url","url":"x"},{"type":"text","text":"world"}]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_str, .{});
+    defer parsed.deinit();
+
+    var out_text: std.ArrayList(u8) = .empty;
+    defer out_text.deinit(gpa);
+    try extractTextContent(gpa, parsed.value.object.get("content").?, &out_text);
+    try std.testing.expectEqualStrings("Hello world", out_text.items);
+
+    var stop_buf: [gen_mod.max_stop_seqs][]const u8 = undefined;
+    const stops = parseStopSeqs(parsed.value.object, &stop_buf);
+    try std.testing.expectEqual(gen_mod.max_stop_seqs, stops.len);
+    try std.testing.expectEqualStrings("END", stops[0]);
+    try std.testing.expectEqualStrings("8", stops[7]);
+
+    var parsed_single = try std.json.parseFromSlice(std.json.Value, gpa, "{\"stop\":\"DONE\",\"content\":\"raw\"}", .{});
+    defer parsed_single.deinit();
+    out_text.clearRetainingCapacity();
+    try extractTextContent(gpa, parsed_single.value.object.get("content").?, &out_text);
+    try std.testing.expectEqualStrings("raw", out_text.items);
+    const single = parseStopSeqs(parsed_single.value.object, &stop_buf);
+    try std.testing.expectEqual(@as(usize, 1), single.len);
+    try std.testing.expectEqualStrings("DONE", single[0]);
 }

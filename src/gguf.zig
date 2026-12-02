@@ -31,6 +31,8 @@ pub const GgmlType = enum(u32) {
             .q5_0 => .{ .block = 32, .bytes = 22 },
             .q5_1 => .{ .block = 32, .bytes = 24 },
             .q8_0 => .{ .block = 32, .bytes = 34 },
+            .q2_k => .{ .block = 256, .bytes = 84 },
+            .q3_k => .{ .block = 256, .bytes = 110 },
             .q4_k => .{ .block = 256, .bytes = 144 },
             .q5_k => .{ .block = 256, .bytes = 176 },
             .q6_k => .{ .block = 256, .bytes = 210 },

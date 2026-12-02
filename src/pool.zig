@@ -34,6 +34,33 @@ pub fn discoverTopology(io: std.Io) CpuTopology {
         return topo;
     }
 
+    var allowed: [max_discovered_cpus]usize = undefined;
+    var allowed_len: usize = 0;
+
+    var aff_set: std.os.linux.cpu_set_t = undefined;
+    @memset(&aff_set, 0);
+    if (std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &aff_set) == 0) {
+        const bits_per_word = @sizeOf(usize) * 8;
+        for (aff_set, 0..) |word, word_idx| {
+            var w = word;
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                const cpu_id = word_idx * bits_per_word + bit;
+                if (cpu_id < max_discovered_cpus and allowed_len < max_discovered_cpus) {
+                    allowed[allowed_len] = cpu_id;
+                    allowed_len += 1;
+                }
+                w &= w - 1;
+            }
+        }
+    }
+    if (allowed_len == 0) {
+        for (0..n) |i| {
+            allowed[allowed_len] = i;
+            allowed_len += 1;
+        }
+    }
+
     var primary: [max_discovered_cpus]usize = undefined;
     var primary_len: usize = 0;
     var secondary: [max_discovered_cpus]usize = undefined;
@@ -42,7 +69,7 @@ pub fn discoverTopology(io: std.Io) CpuTopology {
     var seen_cores: [max_discovered_cpus]u32 = undefined;
     var seen_len: usize = 0;
 
-    for (0..n) |cpu| {
+    for (allowed[0..allowed_len]) |cpu| {
         var path_buf: [64]u8 = undefined;
         const core_path = std.fmt.bufPrint(&path_buf, "/sys/devices/system/cpu/cpu{d}/topology/core_id", .{cpu}) catch continue;
         var buf: [16]u8 = undefined;
@@ -83,9 +110,9 @@ pub fn discoverTopology(io: std.Io) CpuTopology {
     }
 
     if (primary_len == 0) {
-        for (0..n) |i| topo.cpus[i] = i;
-        topo.count = n;
-        topo.physical_count = n;
+        for (allowed[0..allowed_len], 0..) |cpu, i| topo.cpus[i] = cpu;
+        topo.count = allowed_len;
+        topo.physical_count = allowed_len;
         return topo;
     }
 
@@ -252,6 +279,11 @@ test "discoverTopology" {
 
 test "pinCurrentThread" {
     if (builtin.os.tag == .linux) {
+        var orig: std.os.linux.cpu_set_t = undefined;
+        @memset(&orig, 0);
+        _ = std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &orig);
+        defer std.os.linux.sched_setaffinity(0, &orig) catch {};
+
         pinCurrentThread(0);
         var set: std.os.linux.cpu_set_t = undefined;
         @memset(&set, 0);
@@ -259,6 +291,13 @@ test "pinCurrentThread" {
         try std.testing.expectEqual(@as(usize, 0), rc);
         try std.testing.expect((set[0] & 1) != 0);
     }
+}
+
+test "discoverTopology returns valid CPUs" {
+    const topo = discoverTopology(std.testing.io);
+    try std.testing.expect(topo.count > 0);
+    try std.testing.expect(topo.physical_count > 0);
+    try std.testing.expect(topo.physical_count <= topo.count);
 }
 
 test "Pool execution and pinning" {

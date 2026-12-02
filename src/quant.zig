@@ -34,6 +34,8 @@ pub const BlockQ4_1 = extern struct { d: f16, m: f16, qs: [16]u8 };
 pub const BlockQ5_0 = extern struct { d: f16, qh: [4]u8, qs: [16]u8 };
 pub const BlockQ5_1 = extern struct { d: f16, m: f16, qh: [4]u8, qs: [16]u8 };
 pub const BlockQ8_0 = extern struct { d: f16, qs: [32]i8 };
+pub const BlockQ2_K = extern struct { scales: [16]u8, qs: [64]u8, d: f16, dmin: f16 };
+pub const BlockQ3_K = extern struct { hmask: [32]u8, qs: [64]u8, scales: [12]u8, d: f16 };
 pub const BlockQ4_K = extern struct { d: f16, dmin: f16, scales: [12]u8, qs: [128]u8 };
 pub const BlockQ5_K = extern struct { d: f16, dmin: f16, scales: [12]u8, qh: [32]u8, qs: [128]u8 };
 pub const BlockQ6_K = extern struct { ql: [128]u8, qh: [64]u8, scales: [16]i8, d: f16 };
@@ -50,6 +52,8 @@ comptime {
     std.debug.assert(@sizeOf(BlockQ5_0) == 22);
     std.debug.assert(@sizeOf(BlockQ5_1) == 24);
     std.debug.assert(@sizeOf(BlockQ8_0) == 34);
+    std.debug.assert(@sizeOf(BlockQ2_K) == 84);
+    std.debug.assert(@sizeOf(BlockQ3_K) == 110);
     std.debug.assert(@sizeOf(BlockQ4_K) == 144);
     std.debug.assert(@sizeOf(BlockQ5_K) == 176);
     std.debug.assert(@sizeOf(BlockQ6_K) == 210);
@@ -59,7 +63,7 @@ pub const ActKind = enum { f32, q8k, q8b };
 
 pub fn actKind(t: GgmlType) ActKind {
     return switch (t) {
-        .q4_k, .q5_k, .q6_k => .q8k,
+        .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => .q8k,
         .q4_0, .q4_1, .q5_0, .q5_1, .q8_0 => .q8b,
         else => .f32,
     };
@@ -67,7 +71,7 @@ pub fn actKind(t: GgmlType) ActKind {
 
 pub fn isSupported(t: GgmlType) bool {
     return switch (t) {
-        .f32, .f16, .bf16, .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q4_k, .q5_k, .q6_k => true,
+        .f32, .f16, .bf16, .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => true,
         else => false,
     };
 }
@@ -276,7 +280,7 @@ inline fn unpackK45(comptime is5: bool, x: anytype, sm: *const [16]u8, u: *Unpac
 
 fn dotK45(comptime is5: bool, comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usize) [NT]f32 {
     const B = if (is5) BlockQ5_K else BlockQ4_K;
-    const w: [*]const B = @ptrCast(@alignCast(row));
+    const w: [*]align(1) const B = @ptrCast(row);
     var accf: [NT]V8f = @splat(@splat(0));
     var u: Unpacked = undefined;
     for (0..nb) |i| {
@@ -308,7 +312,7 @@ inline fn scalePair(v: V16i16, comptime k: usize) V16i16 {
 }
 
 fn dotQ6K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usize) [NT]f32 {
-    const w: [*]const BlockQ6_K = @ptrCast(@alignCast(row));
+    const w: [*]align(1) const BlockQ6_K = @ptrCast(row);
     const m4: V32u8 = @splat(0x0f);
     const m3: V32u8 = @splat(3);
     var accf: [NT]V8f = @splat(@splat(0));
@@ -333,6 +337,90 @@ fn dotQ6K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usiz
             const y = &acts[t][i];
             // Values are stored +32; remove the offset via the per-16 sums.
             const a = u.dot(y) - (maddwd(scv, y.bsums) << @splat(5));
+            accf[t] = @mulAdd(V8f, @splat(d * y.d), toF(a), accf[t]);
+        }
+    }
+    var r: [NT]f32 = undefined;
+    inline for (0..NT) |t| r[t] = @reduce(.Add, accf[t]);
+    return r;
+}
+
+pub inline fn scalesQ3K(raw: *const [12]u8) [16]u8 {
+    const a0 = std.mem.readInt(u32, raw[0..4], .little);
+    const a1 = std.mem.readInt(u32, raw[4..8], .little);
+    const a2 = std.mem.readInt(u32, raw[8..12], .little);
+    const km1: u32 = 0x03030303;
+    const km2: u32 = 0x0f0f0f0f;
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u32, out[0..4], (a0 & km2) | (((a2 >> 0) & km1) << 4), .little);
+    std.mem.writeInt(u32, out[4..8], (a1 & km2) | (((a2 >> 2) & km1) << 4), .little);
+    std.mem.writeInt(u32, out[8..12], ((a0 >> 4) & km2) | (((a2 >> 4) & km1) << 4), .little);
+    std.mem.writeInt(u32, out[12..16], ((a1 >> 4) & km2) | (((a2 >> 6) & km1) << 4), .little);
+    return out;
+}
+
+fn dotQ2K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usize) [NT]f32 {
+    const w: [*]align(1) const BlockQ2_K = @ptrCast(row);
+    const m2: V32u8 = @splat(3);
+    const m4: @Vector(16, u8) = @splat(0x0f);
+    var accf: [NT]V8f = @splat(@splat(0));
+    var u: Unpacked = undefined;
+    for (0..nb) |i| {
+        const x = &w[i];
+        const raw_sc: @Vector(16, u8) = x.scales;
+        const scv: V16i16 = @intCast(raw_sc & m4);
+        const mnv: V16i16 = @intCast(raw_sc >> @splat(4));
+        inline for (0..2) |half| {
+            const q_vec: V32u8 = x.qs[half * 32 ..][0..32].*;
+            inline for (0..4) |j| {
+                const shift: u3 = @intCast(j * 2);
+                const idx = half * 4 + j;
+                u.q[idx] = (q_vec >> @splat(shift)) & m2;
+                u.s[idx] = scalePair(scv, idx);
+            }
+        }
+        const d = f16f(x.d);
+        const dmin = f16f(x.dmin);
+        var t: usize = 0;
+        while (t < NT) : (t += 1) {
+            const y = &acts[t][i];
+            accf[t] = @mulAdd(V8f, @splat(d * y.d), toF(u.dot(y)), accf[t]);
+            accf[t] = @mulAdd(V8f, @splat(-dmin * y.d), toF(maddwd(y.bsums, mnv)), accf[t]);
+        }
+    }
+    var r: [NT]f32 = undefined;
+    inline for (0..NT) |t| r[t] = @reduce(.Add, accf[t]);
+    return r;
+}
+
+fn dotQ3K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usize) [NT]f32 {
+    const w: [*]align(1) const BlockQ3_K = @ptrCast(row);
+    const m2: V32u8 = @splat(3);
+    const four: V32u8 = @splat(4);
+    const zero_v: V32u8 = @splat(0);
+    var accf: [NT]V8f = @splat(@splat(0));
+    var u: Unpacked = undefined;
+    for (0..nb) |i| {
+        const x = &w[i];
+        const sc_u = scalesQ3K(&x.scales);
+        const scv: V16i16 = @as(V16i16, @intCast(@as(@Vector(16, u8), sc_u))) - @as(V16i16, @splat(32));
+        const hm: V32u8 = x.hmask;
+        inline for (0..2) |half| {
+            const q_vec: V32u8 = x.qs[half * 32 ..][0..32].*;
+            inline for (0..4) |j| {
+                const shift: u3 = @intCast(j * 2);
+                const idx = half * 4 + j;
+                const m_bit: V32u8 = @splat(@as(u8, 1) << @intCast(idx));
+                u.q[idx] = ((q_vec >> @splat(shift)) & m2) | @select(u8, (hm & m_bit) != zero_v, four, zero_v);
+                u.s[idx] = scalePair(scv, idx);
+            }
+        }
+        const d = f16f(x.d);
+        var t: usize = 0;
+        while (t < NT) : (t += 1) {
+            const y = &acts[t][i];
+            // Stored as u_q in 0..7 representing (u_q - 4); subtract 4 * bsums * scales.
+            const a = u.dot(y) - (maddwd(scv, y.bsums) << @splat(2));
             accf[t] = @mulAdd(V8f, @splat(d * y.d), toF(a), accf[t]);
         }
     }
@@ -388,7 +476,7 @@ inline fn dot32(q: V32u8, a: V32i8) V8i32 {
 
 fn dotLegacy(comptime t: GgmlType, comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8B, nb: usize) [NT]f32 {
     const B = LegacyBlock(t);
-    const w: [*]const B = @ptrCast(@alignCast(row));
+    const w: [*]align(1) const B = @ptrCast(row);
     var accf: [NT]V8f = @splat(@splat(0));
     var off: [NT]f32 = @splat(0);
     for (0..nb) |i| {
@@ -412,7 +500,7 @@ fn dotLegacy(comptime t: GgmlType, comptime NT: usize, row: [*]const u8, acts: [
 }
 
 fn dotQ8_0(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8B, nb: usize) [NT]f32 {
-    const w: [*]const BlockQ8_0 = @ptrCast(@alignCast(row));
+    const w: [*]align(1) const BlockQ8_0 = @ptrCast(row);
     var accf: [NT]V8f = @splat(@splat(0));
     for (0..nb) |i| {
         const x = &w[i];
@@ -436,37 +524,61 @@ fn dotQ8_0(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8B, nb: usi
     return r;
 }
 
-fn dotF32(w: [*]const f32, a: [*]const f32, n: usize) f32 {
-    var acc: V16f = @splat(0);
+fn dotF32N(comptime NT: usize, w: [*]align(1) const f32, acts: [NT][*]const f32, n: usize) [NT]f32 {
+    var acc: [NT]V16f = @splat(@splat(0));
     var i: usize = 0;
-    while (i + 16 <= n) : (i += 16) acc += @as(V16f, w[i..][0..16].*) * @as(V16f, a[i..][0..16].*);
-    var s = @reduce(.Add, acc);
-    while (i < n) : (i += 1) s += w[i] * a[i];
-    return s;
+    while (i + 16 <= n) : (i += 16) {
+        const wv: V16f = w[i..][0..16].*;
+        inline for (0..NT) |t| acc[t] += wv * @as(V16f, acts[t][i..][0..16].*);
+    }
+    var r: [NT]f32 = undefined;
+    inline for (0..NT) |t| {
+        var s = @reduce(.Add, acc[t]);
+        var j = i;
+        while (j < n) : (j += 1) s += w[j] * acts[t][j];
+        r[t] = s;
+    }
+    return r;
 }
 
-pub fn dotF16(w: [*]const f16, a: [*]const f32, n: usize) f32 {
-    var acc: V16f = @splat(0);
+pub fn dotF16(w: [*]align(1) const f16, a: [*]const f32, n: usize) f32 {
+    return dotF16N(1, w, .{a}, n)[0];
+}
+
+fn dotF16N(comptime NT: usize, w: [*]align(1) const f16, acts: [NT][*]const f32, n: usize) [NT]f32 {
+    var acc: [NT]V16f = @splat(@splat(0));
     var i: usize = 0;
     while (i + 16 <= n) : (i += 16) {
         const h: @Vector(16, f16) = w[i..][0..16].*;
-        acc += @as(V16f, @floatCast(h)) * @as(V16f, a[i..][0..16].*);
+        const wv: V16f = @floatCast(h);
+        inline for (0..NT) |t| acc[t] += wv * @as(V16f, acts[t][i..][0..16].*);
     }
-    var s = @reduce(.Add, acc);
-    while (i < n) : (i += 1) s += f16f(w[i]) * a[i];
-    return s;
+    var r: [NT]f32 = undefined;
+    inline for (0..NT) |t| {
+        var s = @reduce(.Add, acc[t]);
+        var j = i;
+        while (j < n) : (j += 1) s += f16f(w[j]) * acts[t][j];
+        r[t] = s;
+    }
+    return r;
 }
 
-fn dotBF16(w: [*]const u16, a: [*]const f32, n: usize) f32 {
-    var acc: V16f = @splat(0);
+fn dotBF16N(comptime NT: usize, w: [*]align(1) const u16, acts: [NT][*]const f32, n: usize) [NT]f32 {
+    var acc: [NT]V16f = @splat(@splat(0));
     var i: usize = 0;
     while (i + 16 <= n) : (i += 16) {
         const h: @Vector(16, u32) = @as(@Vector(16, u16), w[i..][0..16].*);
-        acc += @as(V16f, @bitCast(h << @splat(16))) * @as(V16f, a[i..][0..16].*);
+        const wv: V16f = @bitCast(h << @splat(16));
+        inline for (0..NT) |t| acc[t] += wv * @as(V16f, acts[t][i..][0..16].*);
     }
-    var s = @reduce(.Add, acc);
-    while (i < n) : (i += 1) s += bf16f(w[i]) * a[i];
-    return s;
+    var r: [NT]f32 = undefined;
+    inline for (0..NT) |t| {
+        var s = @reduce(.Add, acc[t]);
+        var j = i;
+        while (j < n) : (j += 1) s += bf16f(w[j]) * acts[t][j];
+        r[t] = s;
+    }
+    return r;
 }
 
 inline fn bf16f(v: u16) f32 {
@@ -483,20 +595,21 @@ inline fn castActs(comptime T: type, comptime NT: usize, acts: [NT][*]const u8) 
 /// rows already converted to `actKind(t)`.
 pub inline fn dotN(comptime t: GgmlType, comptime NT: usize, row: [*]const u8, acts: [NT][*]const u8, n: usize) [NT]f32 {
     switch (t) {
+        .q2_k => return dotQ2K(NT, row, castActs(Q8K, NT, acts), n / 256),
+        .q3_k => return dotQ3K(NT, row, castActs(Q8K, NT, acts), n / 256),
         .q4_k => return dotK45(false, NT, row, castActs(Q8K, NT, acts), n / 256),
         .q5_k => return dotK45(true, NT, row, castActs(Q8K, NT, acts), n / 256),
         .q6_k => return dotQ6K(NT, row, castActs(Q8K, NT, acts), n / 256),
         .q4_0, .q4_1, .q5_0, .q5_1 => return dotLegacy(t, NT, row, castActs(Q8B, NT, acts), n / 32),
         .q8_0 => return dotQ8_0(NT, row, castActs(Q8B, NT, acts), n / 32),
         .f32, .f16, .bf16 => {
-            var r: [NT]f32 = undefined;
-            inline for (0..NT) |k| r[k] = switch (t) {
-                .f32 => dotF32(@ptrCast(@alignCast(row)), @ptrCast(@alignCast(acts[k])), n),
-                .f16 => dotF16(@ptrCast(@alignCast(row)), @ptrCast(@alignCast(acts[k])), n),
-                .bf16 => dotBF16(@ptrCast(@alignCast(row)), @ptrCast(@alignCast(acts[k])), n),
+            const fp = castActs(f32, NT, acts);
+            return switch (t) {
+                .f32 => dotF32N(NT, @ptrCast(row), fp, n),
+                .f16 => dotF16N(NT, @ptrCast(row), fp, n),
+                .bf16 => dotBF16N(NT, @ptrCast(row), fp, n),
                 else => unreachable,
             };
-            return r;
         },
         else => unreachable,
     }
@@ -506,22 +619,72 @@ pub inline fn dot(comptime t: GgmlType, row: [*]const u8, act: [*]const u8, n: u
     return dotN(t, 1, row, .{act}, n)[0];
 }
 
+inline fn loadFloat8(comptime t: GgmlType, row: [*]const u8, i: usize) V8f {
+    return switch (t) {
+        .f32 => @as([*]align(1) const f32, @ptrCast(row))[i..][0..8].*,
+        .f16 => @as(V8f, @floatCast(@as(@Vector(8, f16), @as([*]align(1) const f16, @ptrCast(row))[i..][0..8].*))),
+        .bf16 => blk: {
+            const h: @Vector(8, u32) = @as(@Vector(8, u16), @as([*]align(1) const u16, @ptrCast(row))[i..][0..8].*);
+            break :blk @bitCast(h << @splat(16));
+        },
+        else => unreachable,
+    };
+}
+
+inline fn loadFloat1(comptime t: GgmlType, row: [*]const u8, i: usize) f32 {
+    return switch (t) {
+        .f32 => @as([*]align(1) const f32, @ptrCast(row))[i],
+        .f16 => f16f(@as([*]align(1) const f16, @ptrCast(row))[i]),
+        .bf16 => bf16f(@as([*]align(1) const u16, @ptrCast(row))[i]),
+        else => unreachable,
+    };
+}
+
+/// Register-tiled dot products of `R` float weight rows (`.f32`, `.f16`, or `.bf16`)
+/// against `NT` activation vectors, keeping each activation vector load shared across `R` rows.
+pub fn dotFloatRxN(comptime t: GgmlType, comptime R: usize, comptime NT: usize, rows: [R][*]const u8, acts: [NT][*]const u8, n: usize) [R][NT]f32 {
+    const fp = castActs(f32, NT, acts);
+    var acc: [R][NT]V8f = @splat(@splat(@splat(0)));
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        var wv: [R]V8f = undefined;
+        inline for (0..R) |r| wv[r] = loadFloat8(t, rows[r], i);
+        inline for (0..NT) |k| {
+            const av: V8f = fp[k][i..][0..8].*;
+            inline for (0..R) |r| acc[r][k] = @mulAdd(V8f, wv[r], av, acc[r][k]);
+        }
+    }
+    var res: [R][NT]f32 = undefined;
+    inline for (0..R) |r| {
+        inline for (0..NT) |k| {
+            var s = @reduce(.Add, acc[r][k]);
+            var j = i;
+            while (j < n) : (j += 1) s += loadFloat1(t, rows[r], j) * fp[k][j];
+            res[r][k] = s;
+        }
+    }
+    return res;
+}
+
 // ---------------------------------------------------------------------------
 // Dequantization (embedding lookup, tests, non-matmul tensors).
 
 pub fn dequantRow(t: GgmlType, src: [*]const u8, dst: []f32) void {
     const n = dst.len;
     switch (t) {
-        .f32 => @memcpy(dst, @as([*]const f32, @ptrCast(@alignCast(src)))[0..n]),
-        .f16 => for (dst, @as([*]const f16, @ptrCast(@alignCast(src)))[0..n]) |*d, s| {
+        .f32 => {
+            const ws: [*]align(1) const f32 = @ptrCast(src);
+            for (dst, ws[0..n]) |*d, s| d.* = s;
+        },
+        .f16 => for (dst, @as([*]align(1) const f16, @ptrCast(src))[0..n]) |*d, s| {
             d.* = f16f(s);
         },
-        .bf16 => for (dst, @as([*]const u16, @ptrCast(@alignCast(src)))[0..n]) |*d, s| {
+        .bf16 => for (dst, @as([*]align(1) const u16, @ptrCast(src))[0..n]) |*d, s| {
             d.* = bf16f(s);
         },
         inline .q4_0, .q4_1, .q5_0, .q5_1 => |lt| {
             const B = LegacyBlock(lt);
-            const bs: [*]const B = @ptrCast(@alignCast(src));
+            const bs: [*]align(1) const B = @ptrCast(src);
             const zero: i32 = if (@hasField(B, "m")) 0 else if (@hasField(B, "qh")) 16 else 8;
             for (0..n / 32) |i| {
                 const x = &bs[i];
@@ -537,10 +700,61 @@ pub fn dequantRow(t: GgmlType, src: [*]const u8, dst: []f32) void {
             }
         },
         .q8_0 => {
-            const bs: [*]const BlockQ8_0 = @ptrCast(@alignCast(src));
+            const bs: [*]align(1) const BlockQ8_0 = @ptrCast(src);
             for (0..n / 32) |i| {
                 const d = f16f(bs[i].d);
                 for (0..32) |l| dst[i * 32 + l] = d * @as(f32, @floatFromInt(bs[i].qs[l]));
+            }
+        },
+        .q2_k => {
+            const bs: [*]align(1) const BlockQ2_K = @ptrCast(src);
+            for (0..n / 256) |i| {
+                const x = &bs[i];
+                const d = f16f(x.d);
+                const dmin = f16f(x.dmin);
+                const y = dst[i * 256 ..][0..256];
+                for (0..2) |half| {
+                    const qs = x.qs[half * 32 ..][0..32];
+                    const sc = x.scales[half * 8 ..][0..8];
+                    const yy = y[half * 128 ..][0..128];
+                    for (0..4) |j| {
+                        const shift: u3 = @intCast(j * 2);
+                        const d1 = d * @as(f32, @floatFromInt(sc[2 * j] & 0xf));
+                        const m1 = dmin * @as(f32, @floatFromInt(sc[2 * j] >> 4));
+                        const d2 = d * @as(f32, @floatFromInt(sc[2 * j + 1] & 0xf));
+                        const m2 = dmin * @as(f32, @floatFromInt(sc[2 * j + 1] >> 4));
+                        for (0..16) |l| {
+                            yy[j * 32 + l] = d1 * @as(f32, @floatFromInt((qs[l] >> shift) & 3)) - m1;
+                            yy[j * 32 + 16 + l] = d2 * @as(f32, @floatFromInt((qs[16 + l] >> shift) & 3)) - m2;
+                        }
+                    }
+                }
+            }
+        },
+        .q3_k => {
+            const bs: [*]align(1) const BlockQ3_K = @ptrCast(src);
+            for (0..n / 256) |i| {
+                const x = &bs[i];
+                const d = f16f(x.d);
+                const sc = scalesQ3K(&x.scales);
+                const y = dst[i * 256 ..][0..256];
+                for (0..2) |half| {
+                    const qs = x.qs[half * 32 ..][0..32];
+                    const is_base = half * 8;
+                    const yy = y[half * 128 ..][0..128];
+                    for (0..4) |j| {
+                        const shift: u3 = @intCast(j * 2);
+                        const m_bit: u8 = @as(u8, 1) << @intCast(half * 4 + j);
+                        const dl1 = d * @as(f32, @floatFromInt(@as(i32, sc[is_base + 2 * j]) - 32));
+                        const dl2 = d * @as(f32, @floatFromInt(@as(i32, sc[is_base + 2 * j + 1]) - 32));
+                        for (0..16) |l| {
+                            const q1: i32 = @as(i32, (qs[l] >> shift) & 3) - @as(i32, if ((x.hmask[l] & m_bit) != 0) 0 else 4);
+                            const q2: i32 = @as(i32, (qs[16 + l] >> shift) & 3) - @as(i32, if ((x.hmask[16 + l] & m_bit) != 0) 0 else 4);
+                            yy[j * 32 + l] = dl1 * @as(f32, @floatFromInt(q1));
+                            yy[j * 32 + 16 + l] = dl2 * @as(f32, @floatFromInt(q2));
+                        }
+                    }
+                }
             }
         },
         .q4_k, .q5_k => {
@@ -573,7 +787,7 @@ pub fn dequantRow(t: GgmlType, src: [*]const u8, dst: []f32) void {
             }
         },
         .q6_k => {
-            const bs: [*]const BlockQ6_K = @ptrCast(@alignCast(src));
+            const bs: [*]align(1) const BlockQ6_K = @ptrCast(src);
             for (0..n / 256) |i| {
                 const x = &bs[i];
                 const d = f16f(x.d);
@@ -619,13 +833,16 @@ fn dequantAct(kind: ActKind, act: []const u8, dst: []f32) void {
 }
 
 fn checkKernel(comptime t: GgmlType) !void {
-    const n = 1024;
+    return checkKernelWith(t, 0, 1024);
+}
+
+fn checkKernelWith(comptime t: GgmlType, comptime offset: usize, comptime n: usize) !void {
     const l = t.layout().?;
-    var prng = std.Random.DefaultPrng.init(@backingInt(t) * 7919 + 1);
+    var prng = std.Random.DefaultPrng.init(@backingInt(t) * 7919 + 1 + offset + n);
     const r = prng.random();
 
-    var wbuf: [n * 4]u8 align(64) = undefined;
-    const wbytes = wbuf[0 .. n / l.block * l.bytes];
+    var wbuf: [n * 4 + offset]u8 align(64) = undefined;
+    const wbytes = wbuf[offset .. offset + n / l.block * l.bytes];
     r.bytes(wbytes);
     // Overwrite fp16 scale fields with sane values so results stay finite.
     const nb = n / l.block;
@@ -642,6 +859,11 @@ fn checkKernel(comptime t: GgmlType) !void {
                 sane(blk[0..2], 0.01 + r.float(f32) * 0.05);
                 sane(blk[2..4], 0.01 + r.float(f32) * 0.05);
             },
+            .q2_k => {
+                sane(blk[80..82], 0.01 + r.float(f32) * 0.05);
+                sane(blk[82..84], 0.01 + r.float(f32) * 0.05);
+            },
+            .q3_k => sane(blk[108..110], 0.01 + r.float(f32) * 0.05),
             .q4_k, .q5_k => {
                 sane(blk[0..2], 0.01 + r.float(f32) * 0.05);
                 sane(blk[2..4], 0.01 + r.float(f32) * 0.05);
@@ -695,7 +917,7 @@ fn checkKernel(comptime t: GgmlType) !void {
 }
 
 test "quantized kernels match dequantized reference" {
-    inline for (.{ GgmlType.q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q4_k, .q5_k, .q6_k, .f16, .bf16, .f32 }) |t| try checkKernel(t);
+    inline for (.{ GgmlType.q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .f16, .bf16, .f32 }) |t| try checkKernel(t);
 }
 
 test "Q8K quantization round-trips within half a step" {
@@ -731,5 +953,74 @@ test "quantizeQ8K and quantizeQ8B handle subnormal, zero, NaN, and Inf safely" {
         quantizeQ8B(&xb, &qb);
         try std.testing.expect(std.math.isFinite(qb[0].d));
         try std.testing.expect(std.math.isFinite(qb[0].s));
+    }
+}
+
+test "unaligned weight rows and multi-token float dots match reference" {
+    inline for (.{ GgmlType.q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k, .f16, .bf16, .f32 }) |t| {
+        try checkKernelWith(t, 1, 1024);
+    }
+    inline for (.{ GgmlType.f16, .bf16, .f32 }) |t| {
+        try checkKernelWith(t, 1, 37);
+    }
+}
+
+test "dotFloatRxN matches reference for R=2,4 NT=1,4 f32/f16/bf16 unaligned n=37" {
+    const n = 37;
+    const offset = 1;
+    var prng = std.Random.DefaultPrng.init(42);
+    const rand = prng.random();
+
+    inline for ([_]GgmlType{ .f32, .f16, .bf16 }) |t| {
+        const l = t.layout().?;
+        const row_bytes = n / l.block * l.bytes;
+        var wbufs: [4][n * 4 + offset]u8 align(64) = undefined;
+        var rows: [4][*]const u8 = undefined;
+        var wrefs: [4][n]f32 = undefined;
+        for (0..4) |ri| {
+            const wb = wbufs[ri][offset .. offset + row_bytes];
+            for (0..n) |k| {
+                const val = rand.floatNorm(f32);
+                const dst = wb[k * l.bytes ..][0..l.bytes];
+                switch (t) {
+                    .f32 => std.mem.writeInt(u32, dst[0..4], @bitCast(val), .little),
+                    .f16 => std.mem.writeInt(u16, dst[0..2], @bitCast(@as(f16, @floatCast(val))), .little),
+                    .bf16 => std.mem.writeInt(u16, dst[0..2], @truncate(@as(u32, @bitCast(val)) >> 16), .little),
+                    else => unreachable,
+                }
+            }
+            rows[ri] = wb.ptr;
+            dequantRow(t, wb.ptr, &wrefs[ri]);
+        }
+
+        var act_bufs: [4][n]f32 align(64) = undefined;
+        var act_ptrs: [4][*]const u8 = undefined;
+        for (0..4) |k| {
+            for (&act_bufs[k]) |*v| v.* = rand.floatNorm(f32);
+            act_ptrs[k] = @ptrCast(&act_bufs[k]);
+        }
+
+        const r4x1 = dotFloatRxN(t, 4, 1, rows, .{act_ptrs[0]}, n);
+        const r2x4 = dotFloatRxN(t, 2, 4, .{ rows[0], rows[1] }, act_ptrs, n);
+        for (0..4) |ri| {
+            var ref: f64 = 0;
+            var mag: f64 = 0;
+            for (0..n) |j| {
+                ref += @as(f64, wrefs[ri][j]) * act_bufs[0][j];
+                mag += @abs(@as(f64, wrefs[ri][j]) * act_bufs[0][j]);
+            }
+            try std.testing.expect(@abs(@as(f64, r4x1[ri][0]) - ref) <= 1e-4 * mag + 1e-5);
+        }
+        for (0..2) |ri| {
+            for (0..4) |k| {
+                var ref: f64 = 0;
+                var mag: f64 = 0;
+                for (0..n) |j| {
+                    ref += @as(f64, wrefs[ri][j]) * act_bufs[k][j];
+                    mag += @abs(@as(f64, wrefs[ri][j]) * act_bufs[k][j]);
+                }
+                try std.testing.expect(@abs(@as(f64, r2x4[ri][k]) - ref) <= 1e-4 * mag + 1e-5);
+            }
+        }
     }
 }

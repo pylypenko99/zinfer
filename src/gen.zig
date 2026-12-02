@@ -41,6 +41,129 @@ pub const Stats = struct {
     t_gen_ns: u64 = 0,
 };
 
+pub const max_stop_seqs: usize = 8;
+
+/// Buffers incomplete trailing UTF-8 bytes across token boundaries so every
+/// emitted chunk contains whole UTF-8 codepoints (or single invalid bytes).
+pub const Utf8StreamBuf = struct {
+    buf: [4]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn feed(u: *Utf8StreamBuf, bytes: []const u8, ctx: anytype, comptime emitFn: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
+        var i: usize = 0;
+        while (i < bytes.len) {
+            if (u.len > 0) {
+                u.buf[u.len] = bytes[i];
+                u.len += 1;
+                i += 1;
+                const needed = std.unicode.utf8ByteSequenceLength(u.buf[0]) catch {
+                    try emitFn(ctx, u.buf[0..1]);
+                    u.len = 0;
+                    continue;
+                };
+                if (u.len >= needed) {
+                    try emitFn(ctx, u.buf[0..needed]);
+                    u.len = 0;
+                }
+                continue;
+            }
+            const needed = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+            if (i + needed <= bytes.len) {
+                var end = i + needed;
+                while (end < bytes.len) {
+                    const next_needed = std.unicode.utf8ByteSequenceLength(bytes[end]) catch 1;
+                    if (end + next_needed <= bytes.len) {
+                        end += next_needed;
+                    } else break;
+                }
+                try emitFn(ctx, bytes[i..end]);
+                i = end;
+            } else {
+                const avail = bytes.len - i;
+                @memcpy(u.buf[0..avail], bytes[i..]);
+                u.len = @intCast(avail);
+                break;
+            }
+        }
+    }
+
+    pub fn flush(u: *Utf8StreamBuf, ctx: anytype, comptime emitFn: fn (@TypeOf(ctx), []const u8) anyerror!void) !void {
+        if (u.len > 0) {
+            try emitFn(ctx, u.buf[0..u.len]);
+            u.len = 0;
+        }
+    }
+};
+
+/// Buffers only the shortest necessary trailing bytes that could begin a stop
+/// sequence, emitting all confirmed text immediately and stopping at the earliest match.
+pub const StopMatcher = struct {
+    gpa: std.mem.Allocator,
+    stops: []const []const u8,
+    pending: std.ArrayList(u8) = .empty,
+    max_len: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator, stops: []const []const u8) StopMatcher {
+        var mx: usize = 0;
+        for (stops) |s| mx = @max(mx, s.len);
+        return .{ .gpa = gpa, .stops = stops, .max_len = mx };
+    }
+
+    pub fn deinit(m: *StopMatcher) void {
+        m.pending.deinit(m.gpa);
+    }
+
+    /// Feeds `piece` and emits confirmed bytes to `sink`. Returns `true` if a
+    /// stop sequence matched (text before the earliest match is emitted).
+    pub fn feed(m: *StopMatcher, piece: []const u8, sink: anytype) !bool {
+        if (m.max_len == 0) {
+            try sink.emit(piece);
+            return false;
+        }
+        try m.pending.appendSlice(m.gpa, piece);
+        const buf = m.pending.items;
+
+        var earliest: ?usize = null;
+        for (m.stops) |s| {
+            if (s.len == 0) continue;
+            if (std.mem.indexOf(u8, buf, s)) |idx| {
+                if (earliest == null or idx < earliest.?) earliest = idx;
+            }
+        }
+        if (earliest) |pos| {
+            if (pos > 0) try sink.emit(buf[0..pos]);
+            m.pending.clearRetainingCapacity();
+            return true;
+        }
+
+        var keep_tail: usize = 0;
+        for (m.stops) |s| {
+            if (s.len <= 1) continue;
+            var k = @min(buf.len, s.len - 1);
+            while (k > keep_tail) : (k -= 1) {
+                if (std.mem.eql(u8, buf[buf.len - k ..], s[0..k])) {
+                    keep_tail = k;
+                    break;
+                }
+            }
+        }
+        const emit_len = buf.len - keep_tail;
+        if (emit_len > 0) {
+            try sink.emit(buf[0..emit_len]);
+            if (keep_tail > 0) std.mem.copyForwards(u8, m.pending.items[0..keep_tail], m.pending.items[emit_len..]);
+            m.pending.items.len = keep_tail;
+        }
+        return false;
+    }
+
+    pub fn flush(m: *StopMatcher, sink: anytype) !void {
+        if (m.pending.items.len > 0) {
+            try sink.emit(m.pending.items);
+            m.pending.clearRetainingCapacity();
+        }
+    }
+};
+
 pub const Gen = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -56,6 +179,9 @@ pub const Gen = struct {
     draft_smp: ?*sampler_mod.Sampler = null,
     /// Grammar / JSON schema constrained decoding validator.
     json_validator: ?grammar_mod.JsonValidator = null,
+    /// Optional stop sequences checked across generated token boundaries.
+    stop_seqs: []const []const u8 = &.{},
+    stopped_by_seq: bool = false,
     stats: Stats = .{},
     /// Tokens in the target cache, in order (`st.pos` of them).
     cached: std.ArrayList(u32) = .empty,
@@ -174,6 +300,12 @@ pub const Gen = struct {
         }
     };
 
+    fn kvCacheTiles(pos: usize, is_swa: bool, max_tiles: usize) usize {
+        if (pos == 0) return 0;
+        const tiles = (pos + model_mod.kv_tile - 1) / model_mod.kv_tile;
+        return if (is_swa) @min(max_tiles, tiles) else tiles;
+    }
+
     pub fn saveCache(g: *Gen, path: []const u8) !void {
         const file = try std.Io.Dir.cwd().createFile(g.io, path, .{});
         defer file.close(g.io);
@@ -228,21 +360,11 @@ pub const Gen = struct {
                 .attention => |*A| {
                     if (!A.has_kv) continue;
                     const h_dim = if (A.head_dim > 0) A.head_dim else c.head_dim;
-                    const tb_k: usize = switch (st.cache_type) {
-                        .f16 => h_dim * 32,
-                        .q8_0 => h_dim * 17,
-                        .q4_0 => h_dim * 9,
-                        .q2_0, .q2_k => h_dim * 5,
-                    };
-                    const tb_v: usize = switch (st.cache_type) {
-                        .f16 => h_dim * 32,
-                        .q8_0 => h_dim * 17,
-                        .q4_0, .q2_k => h_dim * 9,
-                        .q2_0 => h_dim * 5,
-                    };
+                    const tb_k = st.cache_type.kTileBytes(h_dim);
+                    const tb_v = st.cache_type.vTileBytes(h_dim);
                     const is_swa = A.swa and c.swa_window > 0;
                     const max_tiles = st.slot_tiles[A.kv_slot];
-                    const tiles = if (st.pos == 0) 0 else if (is_swa) @min(max_tiles, (st.pos + model_mod.kv_tile - 1) / model_mod.kv_tile) else (st.pos + model_mod.kv_tile - 1) / model_mod.kv_tile;
+                    const tiles = kvCacheTiles(st.pos, is_swa, max_tiles);
                     const k_bytes_per_head = tiles * tb_k;
                     const v_bytes_per_head = tiles * tb_v;
                     for (0..A.n_kv_heads) |kh| {
@@ -349,21 +471,11 @@ pub const Gen = struct {
                 .attention => |*A| {
                     if (!A.has_kv) continue;
                     const h_dim = if (A.head_dim > 0) A.head_dim else c.head_dim;
-                    const tb_k: usize = switch (st.cache_type) {
-                        .f16 => h_dim * 32,
-                        .q8_0 => h_dim * 17,
-                        .q4_0 => h_dim * 9,
-                        .q2_0, .q2_k => h_dim * 5,
-                    };
-                    const tb_v: usize = switch (st.cache_type) {
-                        .f16 => h_dim * 32,
-                        .q8_0 => h_dim * 17,
-                        .q4_0, .q2_k => h_dim * 9,
-                        .q2_0 => h_dim * 5,
-                    };
+                    const tb_k = st.cache_type.kTileBytes(h_dim);
+                    const tb_v = st.cache_type.vTileBytes(h_dim);
                     const is_swa = A.swa and c.swa_window > 0;
                     const max_tiles = st.slot_tiles[A.kv_slot];
-                    const tiles = if (pos == 0) 0 else if (is_swa) @min(max_tiles, (pos + model_mod.kv_tile - 1) / model_mod.kv_tile) else (pos + model_mod.kv_tile - 1) / model_mod.kv_tile;
+                    const tiles = kvCacheTiles(pos, is_swa, max_tiles);
                     const k_bytes_per_head = tiles * tb_k;
                     const v_bytes_per_head = tiles * tb_v;
                     for (0..A.n_kv_heads) |kh| {
@@ -412,9 +524,16 @@ pub const Gen = struct {
         var history: std.ArrayList(u32) = .empty;
         defer history.deinit(g.gpa);
         const eog = g.decode(prompt, keep, snapshot, n, sink, &history) catch |e| {
-            // An interrupted round can leave unverified drafts in the caches.
-            const desync = g.st.pos != g.cached.items.len or (g.draft_st != null and g.draft_st.?.pos != g.st.pos);
-            if (e != error.ContextFull or desync) g.reset();
+            // Preserve valid prefix on context-full or client/sink disconnect when caches are synced.
+            const is_sink_abort = e == error.BrokenPipe or e == error.ConnectionResetByPeer or e == error.ConnectionAborted or e == error.WriteFailed;
+            const draft_ok = g.draft_st == null or g.draft_st.?.pos == g.st.pos;
+            const synced = g.st.pos >= base and g.st.pos - base <= history.items.len and draft_ok;
+            if ((e == error.ContextFull or is_sink_abort) and synced) {
+                g.cached.shrinkRetainingCapacity(base);
+                g.cached.appendSlice(g.gpa, history.items[0 .. g.st.pos - base]) catch g.reset();
+            } else {
+                g.reset();
+            }
             return e;
         };
         // Tokens enter the cache in `history` order, so it holds a prefix of it.
@@ -515,6 +634,10 @@ pub const Gen = struct {
         const prev_disable_prune = g.st.disable_prune;
         if (g.json_validator != null) g.st.disable_prune = true;
         defer g.st.disable_prune = prev_disable_prune;
+        g.stopped_by_seq = false;
+
+        var stopper: StopMatcher = .init(g.gpa, g.stop_seqs);
+        defer stopper.deinit();
 
         var timer: Timer = .start(g.io);
         const feed = prompt[keep..];
@@ -546,7 +669,11 @@ pub const Gen = struct {
             g.stats.t_gen_ns += timer.lap();
             return cur_tok;
         }
-        try g.take(sink, history, cur_tok, &n_run);
+        if (try g.take(sink, history, cur_tok, &n_run, &stopper)) {
+            g.stopped_by_seq = true;
+            g.stats.t_gen_ns += timer.lap();
+            return null;
+        }
 
         const max_spec_draft = model_mod.max_spec - 1;
         var draft_buf: [max_spec_draft]u32 = undefined;
@@ -617,10 +744,15 @@ pub const Gen = struct {
                 const next_tok = res.tok;
                 if (g.draft_adaptive) adaptive.recordMargin(res.margin);
                 if (g.tok.isEog(next_tok)) {
+                    try stopper.flush(sink);
                     g.stats.t_gen_ns += timer.lap();
                     return next_tok;
                 }
-                try g.take(sink, history, next_tok, &n_run);
+                if (try g.take(sink, history, next_tok, &n_run, &stopper)) {
+                    g.stopped_by_seq = true;
+                    g.stats.t_gen_ns += timer.lap();
+                    return null;
+                }
                 cur_tok = next_tok;
             } else {
                 g.stats.n_drafted += k;
@@ -644,8 +776,13 @@ pub const Gen = struct {
                     const pred = res.tok;
                     last_margin = res.margin;
                     if (pred == draft_buf[accepted_count] and !g.tok.isEog(pred) and n_run < max_new) {
-                        try g.take(sink, history, pred, &n_run);
+                        const hit_stop = try g.take(sink, history, pred, &n_run, &stopper);
                         g.stats.n_accepted += 1;
+                        if (hit_stop) {
+                            g.stopped_by_seq = true;
+                            accepted_count += 1;
+                            break;
+                        }
                     } else {
                         next_cur = pred;
                         // Tree speculation: if target model diverged to an alternative hypothesis,
@@ -663,7 +800,7 @@ pub const Gen = struct {
                     }
                 }
 
-                if (next_cur == null) {
+                if (!g.stopped_by_seq and next_cur == null) {
                     const l = all_logits[k * vocab ..][0..vocab];
                     if (g.json_validator) |*jv| {
                         jv.applyMask(l, g.tok, g.tok.eos);
@@ -687,27 +824,32 @@ pub const Gen = struct {
                     } else dst.pos = g.st.pos;
                 }
 
-                if (n_run >= max_new or interrupted.load(.monotonic)) {
+                if (g.stopped_by_seq or n_run >= max_new or interrupted.load(.monotonic)) {
                     if (interrupted.load(.monotonic)) interrupted.store(false, .monotonic);
                     break;
                 }
                 const next_tok = next_cur.?;
                 if (g.tok.isEog(next_tok)) {
+                    try stopper.flush(sink);
                     g.stats.t_gen_ns += timer.lap();
                     return next_tok;
                 }
-                try g.take(sink, history, next_tok, &n_run);
+                if (try g.take(sink, history, next_tok, &n_run, &stopper)) {
+                    g.stopped_by_seq = true;
+                    break;
+                }
                 cur_tok = next_tok;
             }
         }
+        if (!g.stopped_by_seq) try stopper.flush(sink);
         g.stats.t_gen_ns += timer.lap();
         return null;
     }
 
     /// Emit a sampled token and add it to the context history.
-    fn take(g: *Gen, sink: anytype, history: *std.ArrayList(u32), t: u32, n_run: *usize) !void {
+    fn take(g: *Gen, sink: anytype, history: *std.ArrayList(u32), t: u32, n_run: *usize, stopper: *StopMatcher) !bool {
         const piece = g.tok.piece(t);
-        try sink.emit(piece);
+        const hit = try stopper.feed(piece, sink);
         g.smp.accept(t);
         if (g.json_validator) |*jv| {
             _ = jv.consume(piece);
@@ -715,6 +857,7 @@ pub const Gen = struct {
         try history.append(g.gpa, t);
         n_run.* += 1;
         g.stats.n_gen += 1;
+        return hit;
     }
 
     /// Print the stats line to stderr.
@@ -1028,4 +1171,193 @@ test "AdaptiveDraft feedback control" {
     try std.testing.expectEqual(@as(usize, 0), ad.nextDraft()); // cooldown step 1
     try std.testing.expectEqual(@as(usize, 0), ad.nextDraft()); // cooldown step 2
     try std.testing.expectEqual(@as(usize, 2), ad.nextDraft()); // resumes with cautious probe k=2
+}
+
+test "Utf8StreamBuf handles Cyrillic and 4-byte emoji split across byte boundaries" {
+    const gpa = std.testing.allocator;
+    const Collect = struct {
+        out: std.ArrayList(u8) = .empty,
+        chunks: std.ArrayList(usize) = .empty,
+        gpa: std.mem.Allocator,
+        fn emit(self: *@This(), bytes: []const u8) !void {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(bytes));
+            try self.out.appendSlice(self.gpa, bytes);
+            try self.chunks.append(self.gpa, bytes.len);
+        }
+    };
+    var col: Collect = .{ .gpa = gpa };
+    defer col.out.deinit(gpa);
+    defer col.chunks.deinit(gpa);
+
+    const sample = "Привіт🚀!";
+    var u: Utf8StreamBuf = .{};
+    // Feed in 1-byte and 2-byte irregular pieces splitting multi-byte sequences
+    const slices = [_][]const u8{ sample[0..1], sample[1..3], sample[3..7], sample[7..13], sample[13..15], sample[15..16], sample[16..] };
+    for (slices) |part| try u.feed(part, &col, Collect.emit);
+    try u.flush(&col, Collect.emit);
+
+    try std.testing.expectEqualStrings(sample, col.out.items);
+    for (col.chunks.items) |sz| try std.testing.expect(sz > 0);
+}
+
+test "StopMatcher matches single, split, earliest stop and flushes false prefixes" {
+    const gpa = std.testing.allocator;
+    const Collect = struct {
+        buf: std.ArrayList(u8) = .empty,
+        gpa: std.mem.Allocator,
+        fn emit(self: *@This(), bytes: []const u8) !void {
+            try self.buf.appendSlice(self.gpa, bytes);
+        }
+    };
+
+    // 1. Single-token stop
+    {
+        var c: Collect = .{ .gpa = gpa };
+        defer c.buf.deinit(gpa);
+        var m = StopMatcher.init(gpa, &.{"STOP"});
+        defer m.deinit();
+        try std.testing.expect(!try m.feed("Hello ", &c));
+        try std.testing.expect(try m.feed("worldSTOPignored", &c));
+        try std.testing.expectEqualStrings("Hello world", c.buf.items);
+    }
+
+    // 2. Multi-token split stop + earliest match among multiple stops
+    {
+        var c: Collect = .{ .gpa = gpa };
+        defer c.buf.deinit(gpa);
+        var m = StopMatcher.init(gpa, &.{ "<|end|>", "<|en" });
+        defer m.deinit();
+        try std.testing.expect(!try m.feed("abc<|", &c));
+        try std.testing.expectEqualStrings("abc", c.buf.items);
+        try std.testing.expect(try m.feed("end|>tail", &c));
+        try std.testing.expectEqualStrings("abc", c.buf.items);
+    }
+
+    // 3. False partial prefix flushed cleanly at end
+    {
+        var c: Collect = .{ .gpa = gpa };
+        defer c.buf.deinit(gpa);
+        var m = StopMatcher.init(gpa, &.{"</think>"});
+        defer m.deinit();
+        try std.testing.expect(!try m.feed("ok </thi", &c));
+        try std.testing.expectEqualStrings("ok ", c.buf.items);
+        try std.testing.expect(!try m.feed("ng", &c));
+        try m.flush(&c);
+        try std.testing.expectEqualStrings("ok </thing", c.buf.items);
+    }
+}
+
+test "saveCache and loadCache roundtrip for q4_0 and q2_k formats" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var model: model_mod.Model = undefined;
+    model.cfg = .{
+        .arch = .llama,
+        .dim = 64,
+        .n_layers = 1,
+        .n_heads = 2,
+        .n_kv_heads = 1,
+        .head_dim = 32,
+        .q_dim = 64,
+        .kv_dim = 32,
+        .ffn_dim = 128,
+        .vocab = 1000,
+        .eps = 1e-5,
+        .rope_base = 10000,
+        .rope_scale = 1,
+        .n_rot = 32,
+        .rope_neox = true,
+        .ctx_train = 512,
+    };
+    var layer: model_mod.Layer = undefined;
+    layer.mixer = .{
+        .attention = .{
+            .wq = undefined,
+            .wk = null,
+            .wv = null,
+            .wo = undefined,
+            .gate = null,
+            .bq = null,
+            .bk = null,
+            .bv = null,
+            .q_norm = null,
+            .k_norm = null,
+            .swa = false,
+            .n_kv_heads = 1,
+            .kv_slot = 0,
+            .head_dim = 32,
+            .has_kv = true,
+        },
+    };
+    model.layers = (&layer)[0..1];
+    model.n_attn_layers = 1;
+    model.n_conv_layers = 0;
+
+    for ([_]model_mod.CacheType{ .q4_0, .q2_k }) |ct| {
+        const tiles: usize = 2;
+        const k_bytes = tiles * ct.kTileBytes(32);
+        const v_bytes = tiles * ct.vTileBytes(32);
+        var slot_off = [_]usize{0};
+        var slot_str = [_]usize{k_bytes};
+        var v_slot_off = [_]usize{0};
+        var v_slot_str = [_]usize{v_bytes};
+        var slot_tiles = [_]usize{tiles};
+
+        const kc1 = try gpa.alignedAlloc(u8, .@"32", k_bytes);
+        defer gpa.free(kc1);
+        const vc1 = try gpa.alignedAlloc(u8, .@"32", v_bytes);
+        defer gpa.free(vc1);
+        for (kc1, 0..) |*b, idx| b.* = @truncate(idx * 7 + 3);
+        for (vc1, 0..) |*b, idx| b.* = @truncate(idx * 11 + 5);
+
+        var st1: model_mod.State = undefined;
+        st1.model = &model;
+        st1.ctx = 256;
+        st1.bmax = 512;
+        st1.cache_type = ct;
+        st1.pos = 32;
+        st1.conv_state = &.{};
+        st1.conv_checkpoint = &.{};
+        st1.slot_offsets = &slot_off;
+        st1.slot_strides = &slot_str;
+        st1.v_slot_offsets = &v_slot_off;
+        st1.v_slot_strides = &v_slot_str;
+        st1.slot_tiles = &slot_tiles;
+        st1.k_cache = kc1;
+        st1.v_cache = vc1;
+
+        var smp1 = try sampler_mod.Sampler.init(gpa, 1000, .{});
+        defer smp1.deinit(gpa);
+        var g1: Gen = .{ .gpa = gpa, .io = io, .st = &st1, .tok = undefined, .smp = &smp1 };
+        defer g1.deinit();
+        for (0..32) |i| try g1.cached.append(gpa, @intCast(i + 10));
+
+        const cache_path = "test_quant_kv.cache";
+        defer std.Io.Dir.cwd().deleteFile(io, cache_path) catch {};
+        try g1.saveCache(cache_path);
+
+        const kc2 = try gpa.alignedAlloc(u8, .@"32", k_bytes);
+        defer gpa.free(kc2);
+        const vc2 = try gpa.alignedAlloc(u8, .@"32", v_bytes);
+        defer gpa.free(vc2);
+        @memset(kc2, 0);
+        @memset(vc2, 0);
+
+        var st2 = st1;
+        st2.pos = 0;
+        st2.k_cache = kc2;
+        st2.v_cache = vc2;
+
+        var smp2 = try sampler_mod.Sampler.init(gpa, 1000, .{});
+        defer smp2.deinit(gpa);
+        var g2: Gen = .{ .gpa = gpa, .io = io, .st = &st2, .tok = undefined, .smp = &smp2 };
+        defer g2.deinit();
+
+        try g2.loadCache(cache_path);
+        try std.testing.expectEqual(@as(usize, 32), st2.pos);
+        try std.testing.expectEqualSlices(u32, g1.cached.items, g2.cached.items);
+        try std.testing.expectEqualSlices(u8, kc1, kc2);
+        try std.testing.expectEqualSlices(u8, vc1, vc2);
+    }
 }

@@ -448,11 +448,135 @@ pub const JsonValidator = struct {
         return false;
     }
 
+    /// Returns a 256-byte lookup table where entry `b` is true iff `stepByte(b)`
+    /// succeeds from the current validator state.
+    pub fn allowedFirstBytes(self: *const JsonValidator) [256]bool {
+        var m: [256]bool = @splat(false);
+        const ws = " \t\n\r";
+        const can_push = self.depth < self.stack.len;
+        switch (self.state) {
+            .start => {
+                for (ws) |b| m[b] = true;
+                if (can_push) {
+                    m['{'] = true;
+                    if (!self.is_object_only) m['['] = true;
+                }
+            },
+            .obj_expect_key_or_close => {
+                for (ws) |b| m[b] = true;
+                if (self.depth > 0) m['}'] = true;
+                m['"'] = true;
+            },
+            .obj_expect_key_only => {
+                for (ws) |b| m[b] = true;
+                m['"'] = true;
+            },
+            .inside_key, .inside_str_value => switch (self.escape_state) {
+                .none => {
+                    for (0x20..256) |b| m[b] = true;
+                },
+                .escaped => {
+                    for ("\"\\/bfnrtu") |b| m[b] = true;
+                },
+                .hex1, .hex2, .hex3, .hex4 => {
+                    for ('0'..'9' + 1) |b| m[b] = true;
+                    for ('a'..'f' + 1) |b| m[b] = true;
+                    for ('A'..'F' + 1) |b| m[b] = true;
+                },
+            },
+            .obj_expect_colon => {
+                for (ws) |b| m[b] = true;
+                m[':'] = true;
+            },
+            .arr_expect_val_or_close, .expect_value => {
+                for (ws) |b| m[b] = true;
+                if (self.state == .arr_expect_val_or_close and self.depth > 0) m[']'] = true;
+                m['"'] = true;
+                m['-'] = true;
+                for ('0'..'9' + 1) |b| m[b] = true;
+                m['t'] = true;
+                m['f'] = true;
+                m['n'] = true;
+                if (can_push) {
+                    m['{'] = true;
+                    m['['] = true;
+                }
+            },
+            .inside_num => {
+                switch (self.num_state) {
+                    .minus => for ('0'..'9' + 1) |b| {
+                        m[b] = true;
+                    },
+                    .zero => {
+                        m['.'] = true;
+                        m['e'] = true;
+                        m['E'] = true;
+                    },
+                    .int_digits => {
+                        for ('0'..'9' + 1) |b| m[b] = true;
+                        m['.'] = true;
+                        m['e'] = true;
+                        m['E'] = true;
+                    },
+                    .dot => for ('0'..'9' + 1) |b| {
+                        m[b] = true;
+                    },
+                    .frac_digits => {
+                        for ('0'..'9' + 1) |b| m[b] = true;
+                        m['e'] = true;
+                        m['E'] = true;
+                    },
+                    .exp => {
+                        m['+'] = true;
+                        m['-'] = true;
+                        for ('0'..'9' + 1) |b| m[b] = true;
+                    },
+                    .exp_sign => for ('0'..'9' + 1) |b| {
+                        m[b] = true;
+                    },
+                    .exp_digits => for ('0'..'9' + 1) |b| {
+                        m[b] = true;
+                    },
+                }
+                if (self.num_state.canTerminate()) {
+                    for (ws) |b| m[b] = true;
+                    self.markCommaOrClose(&m);
+                }
+            },
+            .inside_literal => {
+                if (self.lit_idx < self.lit_len) m[self.lit_expected[self.lit_idx]] = true;
+            },
+            .expect_comma_or_close => {
+                for (ws) |b| m[b] = true;
+                self.markCommaOrClose(&m);
+            },
+            .finished => {
+                for (ws) |b| m[b] = true;
+            },
+        }
+        return m;
+    }
+
+    fn markCommaOrClose(self: *const JsonValidator, m: *[256]bool) void {
+        if (self.depth == 0) return;
+        m[','] = true;
+        if (self.stack[self.depth - 1] == .object) {
+            m['}'] = true;
+        } else {
+            m[']'] = true;
+        }
+    }
+
     /// Masks invalid token logits with -infinity.
-    /// Fast path: when in finished state, only EOS/EOT and whitespace tokens are allowed.
+    /// Fast path: when in finished state, only EOS/EOT and whitespace tokens are allowed;
+    /// otherwise uses a 256-byte first-byte filter and plain-string fast path.
     pub fn applyMask(self: *const JsonValidator, logits: []f32, tok: *const Tokenizer, eos_id: ?u32) void {
         const neg_inf = -std.math.inf(f32);
         const is_fin = self.isFinished();
+        const first_ok = if (!is_fin) self.allowedFirstBytes() else undefined;
+        const in_plain_str = !is_fin and
+            (self.state == .inside_key or self.state == .inside_str_value) and
+            self.escape_state == .none;
 
         for (logits, 0..) |*l, id_usize| {
             if (l.* == neg_inf) continue;
@@ -483,9 +607,20 @@ pub const JsonValidator = struct {
             }
 
             const piece = tok.piece(id);
-            if (piece.len == 0) {
+            if (piece.len == 0 or !first_ok[piece[0]]) {
                 l.* = neg_inf;
                 continue;
+            }
+            if (piece.len == 1) continue;
+            if (in_plain_str) {
+                var simple = true;
+                for (piece) |b| {
+                    if (b < 0x20 or b == '"' or b == '\\') {
+                        simple = false;
+                        break;
+                    }
+                }
+                if (simple) continue;
             }
             if (self.tryConsume(piece) == null) {
                 l.* = neg_inf;
@@ -566,4 +701,126 @@ test "JsonValidator.applyMask masks empty tokens and padded vocab ids safely" {
     try std.testing.expectEqual(neg_inf, logits[2]); // EOG masked before finish
     try std.testing.expectEqual(neg_inf, logits[3]); // padded vocab OOB id masked
     try std.testing.expectEqual(neg_inf, logits[4]); // padded vocab OOB id masked
+}
+
+test "JsonValidator.allowedFirstBytes and applyMask match stepByte across all states" {
+    const states = std.meta.tags(State);
+    const esc_states = std.meta.tags(EscapeState);
+    const num_states = std.meta.tags(NumState);
+
+    for ([_]bool{ true, false }) |obj_only| {
+        for ([_]ContainerType{ .object, .array }) |top_kind| {
+            for ([_]usize{ 0, 1, 64 }) |depth| {
+                for (states) |st| {
+                    var jv = JsonValidator{
+                        .state = st,
+                        .depth = depth,
+                        .is_object_only = obj_only,
+                    };
+                    if (depth > 0) {
+                        for (0..depth) |d| jv.stack[d] = top_kind;
+                    }
+                    if (st == .inside_literal) {
+                        @memcpy(jv.lit_expected[0..4], "true");
+                        jv.lit_len = 4;
+                        for (0..5) |idx| {
+                            jv.lit_idx = @intCast(idx);
+                            const mask = jv.allowedFirstBytes();
+                            for (0..256) |bi| {
+                                const b: u8 = @intCast(bi);
+                                var probe = jv;
+                                try std.testing.expectEqual(probe.stepByte(b), mask[bi]);
+                            }
+                        }
+                    } else if (st == .inside_key or st == .inside_str_value) {
+                        for (esc_states) |es| {
+                            jv.escape_state = es;
+                            const mask = jv.allowedFirstBytes();
+                            for (0..256) |bi| {
+                                const b: u8 = @intCast(bi);
+                                var probe = jv;
+                                try std.testing.expectEqual(probe.stepByte(b), mask[bi]);
+                            }
+                        }
+                    } else if (st == .inside_num) {
+                        for (num_states) |ns| {
+                            jv.num_state = ns;
+                            const mask = jv.allowedFirstBytes();
+                            for (0..256) |bi| {
+                                const b: u8 = @intCast(bi);
+                                var probe = jv;
+                                try std.testing.expectEqual(probe.stepByte(b), mask[bi]);
+                            }
+                        }
+                    } else {
+                        const mask = jv.allowedFirstBytes();
+                        for (0..256) |bi| {
+                            const b: u8 = @intCast(bi);
+                            var probe = jv;
+                            try std.testing.expectEqual(probe.stepByte(b), mask[bi]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also verify applyMask matches brute-force tryConsume on diverse multi-byte tokens.
+    var pieces = [_][]const u8{
+        "",         "a",          "hello world", "abc\"def", "abc\\n",
+        "\x01bad",  "{",          "{\n  \"k\":", "}",        "]",
+        ", \"x\":", "123",        ".5",          "rue",      "   \t\n",
+        "<|eos|>",
+    };
+    var piece_buf: [128]u8 = undefined;
+    var piece_off: [pieces.len + 1]u32 = undefined;
+    var off: u32 = 0;
+    for (pieces, 0..) |p, idx| {
+        piece_off[idx] = off;
+        @memcpy(piece_buf[off .. off + p.len], p);
+        off += @intCast(p.len);
+    }
+    piece_off[pieces.len] = off;
+    var eog_arr = [_]u32{pieces.len - 1};
+    const tok: Tokenizer = .{
+        .kind = .bpe,
+        .vocab = &pieces,
+        .types = &.{},
+        .piece_off = &piece_off,
+        .piece_buf = piece_buf[0..off],
+        .specials = &.{},
+        .eog = &eog_arr,
+    };
+
+    const probes = [_][]const u8{ "", "{", "{\"a", "{\"a\":\"abc", "{\"a\":\"\\", "{\"a\":1", "{\"a\":t", "{\"a\":true", "{\"a\":true}" };
+    const neg_inf = -std.math.inf(f32);
+    for (probes) |prefix| {
+        var jv = JsonValidator.initObjectOnly();
+        try std.testing.expect(jv.consume(prefix));
+
+        var got: [pieces.len]f32 = @splat(1.0);
+        jv.applyMask(&got, &tok, pieces.len - 1);
+
+        for (0..pieces.len) |i| {
+            const id: u32 = @intCast(i);
+            const expected_valid = if (jv.isFinished()) blk: {
+                if (tok.isEog(id)) break :blk true;
+                const p = tok.piece(id);
+                var ok = p.len > 0;
+                for (p) |b| {
+                    if (b != ' ' and b != '\t' and b != '\n' and b != '\r') {
+                        ok = false;
+                        break;
+                    }
+                }
+                break :blk ok;
+            } else blk: {
+                if (tok.isEog(id)) break :blk false;
+                const p = tok.piece(id);
+                if (p.len == 0) break :blk false;
+                break :blk jv.tryConsume(p) != null;
+            };
+            try std.testing.expectEqual(expected_valid, got[i] != neg_inf);
+        }
+    }
 }

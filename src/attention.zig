@@ -3,6 +3,14 @@
 
 const std = @import("std");
 const quant = @import("quant.zig");
+const kv_quant = @import("kv_quant.zig");
+
+pub const fwhtSimd = kv_quant.fwhtSimd;
+pub const pmmScaleBlock32_q4 = kv_quant.pmmScaleBlock32_q4;
+pub const pmmScaleBlock32_q2 = kv_quant.pmmScaleBlock32_q2;
+pub const quantBlock32 = kv_quant.quantBlock32;
+pub const quantBlock32_q4 = kv_quant.quantBlock32_q4;
+pub const quantBlock32_q2 = kv_quant.quantBlock32_q2;
 
 pub const CacheType = enum(u32) {
     f16 = 0,
@@ -10,6 +18,24 @@ pub const CacheType = enum(u32) {
     q4_0 = 2,
     q2_0 = 3,
     q2_k = 4,
+
+    pub fn kTileBytes(ct: CacheType, head_dim: usize) usize {
+        return switch (ct) {
+            .f16 => head_dim * 32,
+            .q8_0 => head_dim * 17,
+            .q4_0 => head_dim * 9,
+            .q2_0, .q2_k => head_dim * 5,
+        };
+    }
+
+    pub fn vTileBytes(ct: CacheType, head_dim: usize) usize {
+        return switch (ct) {
+            .f16 => head_dim * 32,
+            .q8_0 => head_dim * 17,
+            .q4_0, .q2_k => head_dim * 9,
+            .q2_0 => head_dim * 5,
+        };
+    }
 };
 
 pub const kv_tile: usize = 16;
@@ -27,229 +53,7 @@ const V8f = @Vector(8, f32);
 const V16f = @Vector(16, f32);
 const V8i32 = @Vector(8, i32);
 
-/// Fast Walsh-Hadamard Transform (FWHT) for power-of-2 length vectors.
-/// Rotates activations by orthogonal matrix H_d (H_d * H_d^T = I),
-/// preserving all inner products and norms exactly (<H x, H y> == <x, y>)
-/// while diffusing heavy-tail outlier dimensions into Gaussian statistics via CLT.
-pub inline fn fwhtSimd(x: []f32) void {
-    const n = x.len;
-    std.debug.assert(n > 0 and (n & (n - 1)) == 0);
-    var len: usize = 1;
-    while (len < n) : (len *= 2) {
-        if (len >= 8) {
-            var i: usize = 0;
-            while (i < n) : (i += 2 * len) {
-                var j: usize = 0;
-                while (j < len) : (j += 8) {
-                    const u: V8f = x[i + j ..][0..8].*;
-                    const v: V8f = x[i + len + j ..][0..8].*;
-                    x[i + j ..][0..8].* = u + v;
-                    x[i + len + j ..][0..8].* = u - v;
-                }
-            }
-        } else {
-            var i: usize = 0;
-            while (i < n) : (i += 2 * len) {
-                for (0..len) |j| {
-                    const u = x[i + j];
-                    const v = x[i + len + j];
-                    x[i + j] = u + v;
-                    x[i + len + j] = u - v;
-                }
-            }
-        }
-    }
-    const norm_s = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
-    if (n >= 8) {
-        const norm_v: V8f = @splat(norm_s);
-        var j: usize = 0;
-        while (j < n) : (j += 8) {
-            x[j..][0..8].* = @as(V8f, x[j..][0..8].*) * norm_v;
-        }
-    } else {
-        for (x) |*v| v.* *= norm_s;
-    }
-}
-
-/// Cephes-style expf on 8 lanes (rel. error ~1e-7).
-inline fn expV(x_in: V8f) V8f {
-    var x = @min(@max(x_in, @as(V8f, @splat(-87.3))), @as(V8f, @splat(88.3)));
-    const fx = @floor(@mulAdd(V8f, x, @as(V8f, @splat(1.44269504088896341)), @as(V8f, @splat(0.5))));
-    x = @mulAdd(V8f, -fx, @as(V8f, @splat(0.693359375)), x);
-    x = @mulAdd(V8f, -fx, @as(V8f, @splat(-2.12194440e-4)), x);
-    var y: V8f = @splat(1.9875691500e-4);
-    y = @mulAdd(V8f, y, x, @as(V8f, @splat(1.3981999507e-3)));
-    y = @mulAdd(V8f, y, x, @as(V8f, @splat(8.3334519073e-3)));
-    y = @mulAdd(V8f, y, x, @as(V8f, @splat(4.1665795894e-2)));
-    y = @mulAdd(V8f, y, x, @as(V8f, @splat(1.6666665459e-1)));
-    y = @mulAdd(V8f, y, x, @as(V8f, @splat(5.0000001201e-1)));
-    const x2 = x * x;
-    y = @mulAdd(V8f, y, x2, x + @as(V8f, @splat(1.0)));
-    const n: @Vector(8, i32) = @intFromFloat(fx);
-    const p2: V8f = @bitCast((n + @as(@Vector(8, i32), @splat(127))) << @splat(23));
-    return @select(f32, x_in < @as(V8f, @splat(-88.0)), @as(V8f, @splat(0.0)), y * p2);
-}
-
-const PmmStats = struct { g2: f32, eta: f32 };
-
-inline fn pmmStats(xs: *const [32]f32, amax: f32) PmmStats {
-    const inv_a: V8f = @splat(1.0 / amax);
-    var s1: V8f = @splat(0);
-    inline for (0..4) |j| {
-        const raw = @as(V8f, xs[j * 8 ..][0..8].*);
-        const clean = @select(f32, raw == raw, raw, @as(V8f, @splat(0)));
-        s1 += clean * inv_a;
-    }
-    const mu = @reduce(.Add, s1) / 32.0;
-    const mu_v: V8f = @splat(mu);
-
-    var s2: V8f = @splat(0);
-    var s3: V8f = @splat(0);
-    var s4: V8f = @splat(0);
-    inline for (0..4) |j| {
-        const raw = @as(V8f, xs[j * 8 ..][0..8].*);
-        const clean = @select(f32, raw == raw, raw, @as(V8f, @splat(0)));
-        const d = clean * inv_a - mu_v;
-        const d2 = d * d;
-        s2 += d2;
-        s3 += d2 * d;
-        s4 += d2 * d2;
-    }
-    const var_c = @max(@reduce(.Add, s2) / 32.0, 1e-12);
-    const sigma = @sqrt(var_c);
-    const c3 = @reduce(.Add, s3) / 32.0;
-    const c4 = @reduce(.Add, s4) / 32.0 - 3.0 * var_c * var_c;
-
-    const gamma3 = c3 / (sigma * var_c);
-    const gamma4 = c4 / (var_c * var_c);
-    const denom = 2.0 + gamma4;
-    const g2 = if (denom > 1e-4) std.math.clamp(1.0 - (gamma3 * gamma3) / denom, 0.1, 1.0) else 1.0;
-
-    const h2_denom = c4 + 2.0 * var_c * var_c;
-    const h2 = if (h2_denom > 1e-12) -c3 / h2_denom else 0.0;
-    const theta_shift = mu + h2 * var_c;
-    const eta = @abs(theta_shift) / sigma;
-    return .{ .g2 = g2, .eta = eta };
-}
-
-/// PMM (Polynomial Maximization Method) scale estimation for 4-bit block quantization.
-/// Evaluates sample moments (m1..m4) and Kunchenko's non-Gaussian variance reduction
-/// factor g2 = 1 - gamma3^2 / (2 + gamma4) with asymmetric shift \hat{\theta} = m1 + h2 * (m2c - c2)
-/// where h2 = -c3 / (c4 + 2*c2^2), adapting the clipping boundary to skewed activation distributions.
-pub inline fn pmmScaleBlock32_q4(xs: *const [32]f32, amax: f32) f32 {
-    if (!(amax > 1e-12) or !std.math.isFinite(amax)) return 0;
-    const st = pmmStats(xs, amax);
-    const asym_penalty = std.math.clamp(0.035 * st.eta, 0.0, 0.05);
-    const factor: f32 = std.math.clamp(0.935 + 0.035 * st.g2 - asym_penalty, 0.88, 0.98);
-    return amax * factor;
-}
-
-/// PMM scale estimation for 2-bit block quantization (q2_0 / q2_k).
-/// 2-bit quantization has only 4 levels (-3, -1, 1, 3); adapting the scale
-/// to sample variance, kurtosis, and asymmetric shift prevents single outliers
-/// from compressing all inner representations.
-pub inline fn pmmScaleBlock32_q2(xs: *const [32]f32, amax: f32) f32 {
-    if (!(amax > 1e-12) or !std.math.isFinite(amax)) return 0;
-    const st = pmmStats(xs, amax);
-    const asym_penalty = std.math.clamp(0.05 * st.eta, 0.0, 0.07);
-    const factor: f32 = std.math.clamp(0.830 + 0.050 * st.g2 - asym_penalty, 0.75, 0.92);
-    return amax * factor;
-}
-
-inline fn safeClampRound(v: V8f, lo: f32, hi: f32) V8i32 {
-    const clean = @select(f32, v == v, v, @as(V8f, @splat(0)));
-    const clamped = @min(@max(clean, @as(V8f, @splat(lo))), @as(V8f, @splat(hi)));
-    return @intFromFloat(@round(clamped));
-}
-
-/// Quantize one 32-value block: max-abs i8 values written with stride
-/// `stride` starting at `vals`, f16 scale at `sc`.
-pub inline fn quantBlock32(xs: *const [32]f32, vals: [*]u8, stride: usize, sc: *align(1) f16) void {
-    var amax: V8f = @splat(0);
-    inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
-    const m_raw = @reduce(.Max, amax);
-    if (!(m_raw > 1e-12) or !std.math.isFinite(m_raw)) {
-        inline for (0..32) |i| vals[i * stride] = 0;
-        sc.* = 0;
-        return;
-    }
-    const m = @min(m_raw * 0.996, 65504.0 * 127.0);
-    const inv = 127.0 / m;
-    if (!std.math.isFinite(inv)) {
-        inline for (0..32) |i| vals[i * stride] = 0;
-        sc.* = 0;
-        return;
-    }
-    const id: V8f = @splat(inv);
-    sc.* = @floatCast(m / 127.0);
-    inline for (0..4) |j| {
-        const v = @as(V8f, xs[j * 8 ..][0..8].*) * id;
-        const qc = safeClampRound(v, -127.0, 127.0);
-        const qb: @Vector(8, i8) = @intCast(qc);
-        inline for (0..8) |i| vals[(j * 8 + i) * stride] = @bitCast(qb[i]);
-    }
-}
-
-/// Quantize one 32-value block to symmetric 4-bit nibbles:
-/// values in [-7, 7] represented as 4-bit two's complement in [0, 15],
-/// written to `q4[0..32]`, with f16 scale written to `sc`.
-pub inline fn quantBlock32_q4(xs: *const [32]f32, q4: *[32]u8, sc: *align(1) f16) void {
-    var amax: V8f = @splat(0);
-    inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
-    const m_raw = @reduce(.Max, amax);
-    if (!(m_raw > 1e-12) or !std.math.isFinite(m_raw)) {
-        @memset(q4, 0);
-        sc.* = 0;
-        return;
-    }
-    const m_pmm = pmmScaleBlock32_q4(xs, m_raw);
-    if (!(m_pmm > 1e-12) or !std.math.isFinite(m_pmm)) {
-        @memset(q4, 0);
-        sc.* = 0;
-        return;
-    }
-    const m = @min(m_pmm, 65504.0 * 7.0);
-    const id: V8f = @splat(7.0 / m);
-    sc.* = @floatCast(m / 7.0);
-    inline for (0..4) |j| {
-        const v = @as(V8f, xs[j * 8 ..][0..8].*) * id;
-        const qc = safeClampRound(v, -7.0, 7.0);
-        const qb: @Vector(8, i8) = @intCast(qc);
-        const qu: [8]u8 = @as(@Vector(8, u8), @bitCast(qb)) & @as(@Vector(8, u8), @splat(0x0F));
-        q4[j * 8 ..][0..8].* = qu;
-    }
-}
-
-/// Quantize one 32-value block to symmetric 2-bit levels:
-/// values in {-3, -1, 1, 3} mapped to codes {0, 1, 2, 3},
-/// written to `q2[0..32]`, with f16 scale written to `sc`.
-pub inline fn quantBlock32_q2(xs: *const [32]f32, q2: *[32]u8, sc: *align(1) f16) void {
-    var amax: V8f = @splat(0);
-    inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
-    const m_raw = @reduce(.Max, amax);
-    if (!(m_raw > 1e-12) or !std.math.isFinite(m_raw)) {
-        @memset(q2, 1);
-        sc.* = 0;
-        return;
-    }
-    const m_pmm = pmmScaleBlock32_q2(xs, m_raw);
-    if (!(m_pmm > 1e-12) or !std.math.isFinite(m_pmm)) {
-        @memset(q2, 1);
-        sc.* = 0;
-        return;
-    }
-    const m = @min(m_pmm, 65504.0 * 3.0);
-    const s = m / 3.0;
-    sc.* = @floatCast(s);
-    const id: V8f = @splat(1.0 / s);
-    inline for (0..4) |j| {
-        const v = @as(V8f, xs[j * 8 ..][0..8].*) * id;
-        const mapped = v * @as(V8f, @splat(0.5)) + @as(V8f, @splat(1.5));
-        const qc = safeClampRound(mapped, 0.0, 3.0);
-        const qb: @Vector(8, u8) = @intCast(qc);
-        q2[j * 8 ..][0..8].* = qb;
-    }
-}
+const expV = @import("ffn.zig").expV;
 
 /// Online-softmax attention of NQ queries against one KV head; query i sees
 /// positions [lo[i], np[i]). Writes the normalized outputs to `out`.
@@ -1687,156 +1491,6 @@ test "FlashDecoding chunked attention matches unchunked reference across cache f
     }
 }
 
-test "PMM adaptive scale and asymmetric shift estimator on symmetric vs skewed data" {
-    var sym_xs: [32]f32 = undefined;
-    for (0..16) |i| {
-        const val: f32 = @as(f32, @floatFromInt(i + 1)) * 0.1;
-        sym_xs[i] = val;
-        sym_xs[i + 16] = -val;
-    }
-    const sym_amax: f32 = 1.6;
-    const s_q4 = pmmScaleBlock32_q4(&sym_xs, sym_amax);
-    const s_q2 = pmmScaleBlock32_q2(&sym_xs, sym_amax);
-    try std.testing.expect(s_q4 > 1.45 and s_q4 <= sym_amax);
-    try std.testing.expect(s_q2 > 1.25 and s_q2 <= sym_amax);
-
-    var skewed_xs: [32]f32 = undefined;
-    for (0..31) |i| {
-        skewed_xs[i] = @as(f32, @floatFromInt(i % 5)) * 0.2 - 0.2;
-    }
-    skewed_xs[31] = 6.0;
-    const skew_amax: f32 = 6.0;
-
-    const skew_s_q4 = pmmScaleBlock32_q4(&skewed_xs, skew_amax);
-    const skew_s_q2 = pmmScaleBlock32_q2(&skewed_xs, skew_amax);
-
-    const ratio_q4 = skew_s_q4 / skew_amax;
-    const ratio_q2 = skew_s_q2 / skew_amax;
-    try std.testing.expect(ratio_q4 < 0.95);
-    try std.testing.expect(ratio_q2 < 0.85);
-
-    var q2: [32]u8 = undefined;
-    var sc_q2: f16 = undefined;
-    quantBlock32_q2(&skewed_xs, &q2, &sc_q2);
-    try std.testing.expect(sc_q2 > 0);
-
-    var q4: [32]u8 = undefined;
-    var sc_q4: f16 = undefined;
-    quantBlock32_q4(&skewed_xs, &q4, &sc_q4);
-    try std.testing.expect(sc_q4 > 0);
-}
-
-/// DeepSeek Multi-Head Latent Attention (MLA) decoupled keys & latent projection.
-pub const MlaParams = struct {
-    kv_lora_rank: usize = 512,      // d_c
-    qk_rope_head_dim: usize = 64,   // d_R
-    qk_nope_head_dim: usize = 128,  // d_nope
-    v_head_dim: usize = 128,        // d_v
-    n_heads: usize = 16,
-};
-
-/// Projects and splits input into latent KV vector c_kv [kv_lora_rank] and decoupled position key k_rope [qk_rope_head_dim].
-pub fn mlaSplitKv(
-    raw_kv: []const f32,
-    c_kv: []f32,
-    k_rope: []f32,
-    params: MlaParams,
-) void {
-    const dc = params.kv_lora_rank;
-    const dr = params.qk_rope_head_dim;
-    std.debug.assert(raw_kv.len >= dc + dr and c_kv.len >= dc and k_rope.len >= dr);
-    @memcpy(c_kv[0..dc], raw_kv[0..dc]);
-    @memcpy(k_rope[0..dr], raw_kv[dc .. dc + dr]);
-}
-
-/// Computes MLA attention score combining content dot-product and decoupled RoPE dot-product:
-/// score = <q_nope, k_nope> + <q_rope, k_rope>
-pub fn mlaScore(
-    q_nope: []const f32,
-    k_nope: []const f32,
-    q_rope: []const f32,
-    k_rope: []const f32,
-) f32 {
-    std.debug.assert(q_nope.len == k_nope.len and q_rope.len == k_rope.len);
-    var score: f32 = 0.0;
-    var i: usize = 0;
-    while (i + 8 <= q_nope.len) : (i += 8) {
-        const qv: V8f = q_nope[i..][0..8].*;
-        const kv: V8f = k_nope[i..][0..8].*;
-        score += @reduce(.Add, qv * kv);
-    }
-    while (i < q_nope.len) : (i += 1) {
-        score += q_nope[i] * k_nope[i];
-    }
-    var j: usize = 0;
-    while (j + 8 <= q_rope.len) : (j += 8) {
-        const qv: V8f = q_rope[j..][0..8].*;
-        const kv: V8f = k_rope[j..][0..8].*;
-        score += @reduce(.Add, qv * kv);
-    }
-    while (j < q_rope.len) : (j += 1) {
-        score += q_rope[j] * k_rope[j];
-    }
-    return score;
-}
-
-test "DeepSeek MLA split and score computation" {
-    const params = MlaParams{
-        .kv_lora_rank = 16,
-        .qk_rope_head_dim = 8,
-        .qk_nope_head_dim = 16,
-        .v_head_dim = 16,
-        .n_heads = 2,
-    };
-    var raw: [24]f32 = undefined;
-    for (0..24) |i| raw[i] = @floatFromInt(i + 1);
-
-    var c_kv: [16]f32 = undefined;
-    var k_rope: [8]f32 = undefined;
-    mlaSplitKv(&raw, &c_kv, &k_rope, params);
-    try std.testing.expectEqual(1.0, c_kv[0]);
-    try std.testing.expectEqual(16.0, c_kv[15]);
-    try std.testing.expectEqual(17.0, k_rope[0]);
-    try std.testing.expectEqual(24.0, k_rope[7]);
-
-    var q_nope: [16]f32 = undefined;
-    var q_rope: [8]f32 = undefined;
-    @memset(&q_nope, 1.0);
-    @memset(&q_rope, 0.5);
-
-    const s = mlaScore(&q_nope, &c_kv, &q_rope, &k_rope);
-    // <1.0, 1..16> = 136.0
-    // <0.5, 17..24> = 0.5 * 164 = 82.0
-    // Total = 136 + 82 = 218.0
-    try std.testing.expectApproxEqAbs(@as(f32, 218.0), s, 1e-4);
-}
-
-test "quantBlock32* handles tiny, subnormal, overflow, NaN, and Inf safely" {
-    const cases = [_]f32{ 0.0, 1e-15, 1e-40, 1e10, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
-    for (cases) |val| {
-        var xs: [32]f32 = @splat(0.0);
-        xs[0] = val;
-        if (std.math.isNan(val)) xs[1] = 1.0;
-
-        var q8: [32]u8 = undefined;
-        var sc8: f16 = undefined;
-        quantBlock32(&xs, &q8, 1, &sc8);
-        try std.testing.expect(std.math.isFinite(@as(f32, sc8)));
-
-        var q4: [32]u8 = undefined;
-        var sc4: f16 = undefined;
-        quantBlock32_q4(&xs, &q4, &sc4);
-        try std.testing.expect(std.math.isFinite(@as(f32, sc4)));
-        for (q4) |b| try std.testing.expect(b <= 15);
-
-        var q2: [32]u8 = undefined;
-        var sc2: f16 = undefined;
-        quantBlock32_q2(&xs, &q2, &sc2);
-        try std.testing.expect(std.math.isFinite(@as(f32, sc2)));
-        for (q2) |b| try std.testing.expect(b <= 3);
-    }
-}
-
 test "attendBlockChunk handles tile_start > ntiles without underflow" {
     const hd: usize = 32;
     var q_buf: [hd]f32 = @splat(1.0);
@@ -1865,31 +1519,4 @@ test "attendBlockChunk handles tile_start > ntiles without underflow" {
     try std.testing.expectEqual(-std.math.inf(f32), ps.m[0]);
     try std.testing.expectEqual(@as(f32, 0.0), ps.l[0]);
     for (out_buf) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
-}
-
-test "PMM scale invariance across 1e-5..1e10 and fwhtSimd n=4" {
-    var base_xs: [32]f32 = undefined;
-    for (0..31) |i| base_xs[i] = @as(f32, @floatFromInt(i % 5)) * 0.2 - 0.2;
-    base_xs[31] = 6.0;
-
-    const r4_base = pmmScaleBlock32_q4(&base_xs, 6.0) / 6.0;
-    const r2_base = pmmScaleBlock32_q2(&base_xs, 6.0) / 6.0;
-
-    for ([_]f32{ 1e-5, 1e6, 1e10 }) |mult| {
-        var scaled: [32]f32 = undefined;
-        for (base_xs, 0..) |v, i| scaled[i] = v * mult;
-        const amax = 6.0 * mult;
-        const s4 = pmmScaleBlock32_q4(&scaled, amax);
-        const s2 = pmmScaleBlock32_q2(&scaled, amax);
-        try std.testing.expect(std.math.isFinite(s4));
-        try std.testing.expect(std.math.isFinite(s2));
-        try std.testing.expectApproxEqAbs(r4_base, s4 / amax, 1e-4);
-        try std.testing.expectApproxEqAbs(r2_base, s2 / amax, 1e-4);
-    }
-
-    var v4 = [_]f32{ 1.0, -2.0, 3.0, -4.0 };
-    fwhtSimd(&v4);
-    var norm2: f32 = 0;
-    for (v4) |x| norm2 += x * x;
-    try std.testing.expectApproxEqAbs(@as(f32, 30.0), norm2, 1e-4);
 }

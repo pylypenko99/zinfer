@@ -203,13 +203,57 @@ pub const Sampler = struct {
         var n: usize = 0;
         const k = @min(if (s.p.top_k == 0 or s.p.top_k > logits.len) logits.len else s.p.top_k, s.cand.len);
         if (k == 0) return argmaxWithMargin(logits);
+        var fast_margin: ?f32 = null;
+        var dropped_exp: f32 = 0;
         if (k == logits.len) {
-            for (logits, 0..) |v, i| {
-                if (std.math.isNan(v)) continue;
-                s.cand[n] = .{ .id = @intCast(i), .v = v };
-                n += 1;
+            var use_fast_minp = false;
+            var mx_scan: f32 = -std.math.inf(f32);
+            if (s.p.min_p > 0.0 and s.p.min_p <= 1.0 and std.math.isFinite(s.p.min_p)) {
+                var second_mx: f32 = -std.math.inf(f32);
+                var n_finite: usize = 0;
+                var has_pos_inf = false;
+                for (logits) |v| {
+                    if (std.math.isNan(v)) continue;
+                    if (v == std.math.inf(f32)) {
+                        has_pos_inf = true;
+                        break;
+                    }
+                    if (v <= -std.math.inf(f32)) continue;
+                    n_finite += 1;
+                    if (v >= mx_scan) {
+                        second_mx = mx_scan;
+                        mx_scan = v;
+                    } else if (v > second_mx) {
+                        second_mx = v;
+                    }
+                }
+                if (!has_pos_inf and n_finite > 0) {
+                    use_fast_minp = true;
+                    fast_margin = if (n_finite >= 2) mx_scan - second_mx else 10.0;
+                }
             }
-            std.mem.sort(Cand, s.cand[0..n], {}, gt);
+            if (use_fast_minp) {
+                const min_thresh = mx_scan + @log(s.p.min_p) - 1e-5;
+                const cut_exp = mx_scan - 20.0;
+                const need_top_p = s.p.top_p < 1.0;
+                for (logits, 0..) |v, i| {
+                    if (std.math.isNan(v) or v <= -std.math.inf(f32)) continue;
+                    if (v >= min_thresh) {
+                        s.cand[n] = .{ .id = @intCast(i), .v = v };
+                        n += 1;
+                    } else if (need_top_p and v > cut_exp) {
+                        dropped_exp += @exp(v - mx_scan);
+                    }
+                }
+                std.mem.sort(Cand, s.cand[0..n], {}, gt);
+            } else {
+                for (logits, 0..) |v, i| {
+                    if (std.math.isNan(v)) continue;
+                    s.cand[n] = .{ .id = @intCast(i), .v = v };
+                    n += 1;
+                }
+                std.mem.sort(Cand, s.cand[0..n], {}, gt);
+            }
         } else {
             for (logits, 0..) |v, i| {
                 if (std.math.isNan(v)) continue;
@@ -228,12 +272,12 @@ pub const Sampler = struct {
         while (finite_n < n and s.cand[finite_n].v > -std.math.inf(f32)) : (finite_n += 1) {}
         n = finite_n;
         const c = s.cand[0..n];
-        const margin: f32 = if (n >= 2) mx - c[1].v else 10.0;
+        const margin: f32 = fast_margin orelse if (n >= 2) mx - c[1].v else 10.0;
 
         // top-p, then min-p, on untempered probabilities (relative to the top one).
         var keep = n;
         if (s.p.top_p < 1) {
-            var total: f32 = 0;
+            var total: f32 = dropped_exp;
             for (c) |e| total += @exp(e.v - mx);
             var acc: f32 = 0;
             for (c, 0..) |e, i| {
@@ -862,4 +906,89 @@ test "CandidateTree.findAlternative picks highest score and PromptLookup finds p
     const n = PromptLookup.find(&periodic, 2, &draft);
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, &draft);
+}
+
+test "Sampler fast min_p pre-filter with top_k == 0 matches full-sort reference" {
+    const gpa = std.testing.allocator;
+    const vocab = 4096;
+
+    var base_logits = try gpa.alloc(f32, vocab);
+    defer gpa.free(base_logits);
+    var ref_cand = try gpa.alloc(Cand, vocab);
+    defer gpa.free(ref_cand);
+
+    var prng = std.Random.DefaultPrng.init(1337);
+    for (0..vocab) |i| base_logits[i] = prng.random().floatNorm(f32) * 1.5;
+    base_logits[17] = 7.5;
+    base_logits[404] = 6.9;
+    base_logits[1234] = 5.2;
+    base_logits[2025] = 4.6;
+    base_logits[3000] = -std.math.inf(f32);
+
+    for ([_]f32{ 1.0, 0.9 }) |top_p| {
+        for ([_]u64{ 11, 29, 77 }) |seed| {
+            var smp = try Sampler.init(gpa, vocab, .{
+                .temp = 0.8,
+                .top_k = 0,
+                .top_p = top_p,
+                .min_p = 0.05,
+                .repeat_penalty = 1.0,
+                .seed = seed,
+            });
+            defer smp.deinit(gpa);
+
+            const logits_fast = try gpa.dupe(f32, base_logits);
+            defer gpa.free(logits_fast);
+            const got = smp.sampleWithMargin(logits_fast);
+
+            // Reference full-sort implementation over all non-NaN logits
+            var n_ref: usize = 0;
+            for (base_logits, 0..) |v, i| {
+                if (std.math.isNan(v)) continue;
+                ref_cand[n_ref] = .{ .id = @intCast(i), .v = v };
+                n_ref += 1;
+            }
+            std.mem.sort(Cand, ref_cand[0..n_ref], {}, Sampler.gt);
+            var finite_n: usize = 1;
+            while (finite_n < n_ref and ref_cand[finite_n].v > -std.math.inf(f32)) : (finite_n += 1) {}
+            const c = ref_cand[0..finite_n];
+            const mx = c[0].v;
+            const ref_margin = mx - c[1].v;
+            var keep = finite_n;
+            if (top_p < 1.0) {
+                var tot: f32 = 0;
+                for (c) |e| tot += @exp(e.v - mx);
+                var acc: f32 = 0;
+                for (c, 0..) |e, idx| {
+                    acc += @exp(e.v - mx);
+                    if (acc >= top_p * tot) {
+                        keep = idx + 1;
+                        break;
+                    }
+                }
+            }
+            for (c[0..keep], 0..) |e, idx| {
+                if (@exp(e.v - mx) < 0.05) {
+                    keep = @max(idx, 1);
+                    break;
+                }
+            }
+            var tot_prob: f32 = 0;
+            for (c[0..keep]) |*e| {
+                e.v = @exp((e.v - mx) / 0.8);
+                tot_prob += e.v;
+            }
+            var ref_rng = std.Random.DefaultPrng.init(seed);
+            var r = ref_rng.random().float(f32) * tot_prob;
+            var expected_tok: u32 = c[0].id;
+            for (c[0..keep]) |e| {
+                if (e.v > 0) expected_tok = e.id;
+                r -= e.v;
+                if (r <= 0 and e.v > 0) break;
+            } else expected_tok = c[keep - 1].id;
+
+            try std.testing.expectEqual(expected_tok, got.tok);
+            try std.testing.expectEqual(ref_margin, got.margin);
+        }
+    }
 }

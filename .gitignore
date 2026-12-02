@@ -2,3 +2,5 @@
 zig-out/
 models/
 graphify-out/
+zinfer-pc-setup.ps1
+.~lock.*

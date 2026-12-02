@@ -19,6 +19,7 @@ const GgmlType = gguf.GgmlType;
 const Allocator = std.mem.Allocator;
 
 pub const rope_mod = @import("rope.zig");
+pub const config_mod = @import("config.zig");
 pub const attention_mod = @import("attention.zig");
 pub const ffn_mod = @import("ffn.zig");
 
@@ -26,10 +27,12 @@ pub const rope = rope_mod;
 pub const attention = attention_mod;
 pub const ffn = ffn_mod;
 
-pub const Arch = enum { llama, qwen2, qwen3, lfm2, lfm3, gemma3, gemma4, qwen2moe, mixtral, deepseek2 };
+pub const Arch = config_mod.Arch;
 pub const CacheType = attention.CacheType;
-pub const max_layers = 256;
-pub const max_active_experts = 256;
+pub const max_layers = config_mod.max_layers;
+pub const max_active_experts = config_mod.max_active_experts;
+pub const Config = config_mod.Config;
+pub const LoadOptions = config_mod.LoadOptions;
 
 // Re-exports from decomposed modules for backwards-compatibility
 pub const kv_tile = attention.kv_tile;
@@ -56,49 +59,6 @@ pub const routeTopK = ffn.routeTopK;
 
 pub const ropeFreqs = rope.ropeFreqs;
 pub const ntkAwareBase = rope.ntkAwareBase;
-
-pub const Config = struct {
-    arch: Arch,
-    dim: usize,
-    n_layers: usize,
-    n_heads: usize,
-    /// Largest KV head count of any attention layer.
-    n_kv_heads: usize,
-    head_dim: usize,
-    q_dim: usize,
-    kv_dim: usize,
-    ffn_dim: usize,
-    vocab: usize,
-    eps: f32,
-    rope_base: f32,
-    rope_scale: f32,
-    n_rot: usize,
-    rope_neox: bool,
-    ctx_train: usize,
-    /// Sliding-window attention layers (0 = none): window size and RoPE base/scale.
-    swa_window: usize = 0,
-    rope_base_swa: f32 = 10000,
-    rope_scale_swa: f32 = 1,
-    key_length_swa: usize = 0,
-    n_rot_swa: usize = 0,
-    final_logit_softcapping: f32 = 0,
-    n_embd_per_layer: usize = 0,
-    shared_kv_layers: usize = 0,
-    /// Short-convolution layers (LFM): kernel length, 0 = none.
-    conv_kernel: usize = 0,
-    /// Token embeddings are multiplied by this (Gemma: sqrt(dim)).
-    embd_scale: f32 = 1,
-    /// Scale of the attention logits q.k.
-    attn_scale: f32 = 1,
-    /// GELU-gated FFN (Gemma) instead of SiLU.
-    gelu: bool = false,
-    /// MoE (Mixture of Experts) configuration (0 = dense model).
-    n_experts: usize = 0,
-    n_experts_used: usize = 0,
-    n_shared_experts: usize = 0,
-    expert_feed_forward_length: usize = 0,
-    expert_weights_scale: f32 = 1.0,
-};
 
 pub const Tensor = struct {
     typ: GgmlType,
@@ -212,13 +172,6 @@ pub const Layer = struct {
             .moe => |*m| if (m.experts.len > 0) &m.experts[0].w_down else if (m.shared) |*s| &s.w_down else &m.router,
         };
     }
-};
-
-pub const LoadOptions = struct {
-    /// Interleave weights for the x8 kernels (otherwise plain per-row kernels).
-    repack: bool = true,
-    /// Fast two-stage coarse-to-fine output projection on lm_head.
-    prune_vocab: bool = true,
 };
 
 pub const Model = struct {
@@ -392,166 +345,27 @@ pub const Model = struct {
     }
 
     fn key(self: *const Model, buf: []u8, comptime suffix: []const u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{s}." ++ suffix, .{self.arch_prefix}) catch unreachable;
+        return config_mod.key(self.arch_prefix, buf, suffix);
     }
 
     fn readConfig(self: *Model) !void {
-        const f = &self.file;
-        const arch_s = f.getString("general.architecture") orelse return error.MissingArchitecture;
-        const arch = std.meta.stringToEnum(Arch, arch_s) orelse if (std.mem.eql(u8, arch_s, "qwen2_moe"))
-            Arch.qwen2moe
-        else if (std.mem.eql(u8, arch_s, "gemma-4") or std.mem.eql(u8, arch_s, "gemma4"))
-            Arch.gemma4
-        else {
-            std.log.err("unsupported architecture '{s}' (supported: llama, qwen2, qwen3, lfm2, lfm3, gemma3, gemma4, qwen2moe, mixtral, deepseek2)", .{arch_s});
-            return error.UnsupportedArchitecture;
-        };
-        self.arch_prefix = arch_s;
-        self.cfg.arch = arch;
-        var kb: [128]u8 = undefined;
-        const req = struct {
-            fn u(file: *const gguf.File, k: []const u8) !usize {
-                return @intCast(file.getUint(k) orelse {
-                    std.log.err("missing metadata key {s}", .{k});
-                    return error.MissingMetadata;
-                });
-            }
-        }.u;
-        const c = &self.cfg;
-        c.dim = try req(f, self.key(&kb, "embedding_length"));
-        c.n_layers = try req(f, self.key(&kb, "block_count"));
-        c.n_heads = try req(f, self.key(&kb, "attention.head_count"));
-        if (c.dim == 0 or c.n_layers == 0 or c.n_layers > max_layers or c.n_heads == 0) return error.InvalidConfig;
-        c.n_kv_heads = 0;
-        for (0..c.n_layers) |i| c.n_kv_heads = @max(c.n_kv_heads, self.layerKvHeads(i));
-        if (c.n_kv_heads == 0) return error.InvalidConfig;
-        c.ffn_dim = blk: {
-            const k = self.key(&kb, "feed_forward_length");
-            if (f.getArray(k)) |a| {
-                var max_ffn: usize = 0;
-                for (0..a.len) |idx| {
-                    const val: usize = switch (a.elem) {
-                        .i32 => @intCast(@max(0, a.item(i32, idx))),
-                        .u32 => a.item(u32, idx),
-                        .u64 => a.item(u64, idx),
-                        .i64 => @intCast(@max(0, a.item(i64, idx))),
-                        else => 0,
-                    };
-                    max_ffn = @max(max_ffn, val);
-                }
-                break :blk max_ffn;
-            }
-            break :blk try req(f, k);
-        };
-        c.head_dim = @intCast(f.getUint(self.key(&kb, "attention.key_length")) orelse c.dim / c.n_heads);
-        c.key_length_swa = @intCast(f.getUint(self.key(&kb, "attention.key_length_swa")) orelse c.head_dim);
-        if (c.head_dim == 0 or c.key_length_swa == 0) return error.InvalidConfig;
-        c.q_dim = c.n_heads * c.head_dim;
-        c.kv_dim = c.n_kv_heads * c.head_dim;
-        c.eps = @floatCast(f.getFloat(self.key(&kb, "attention.layer_norm_rms_epsilon")) orelse 1e-5);
-        c.rope_base = @floatCast(f.getFloat(self.key(&kb, "rope.freq_base")) orelse 10000);
-        c.n_rot = @intCast(f.getUint(self.key(&kb, "rope.dimension_count")) orelse c.head_dim);
-        c.n_rot_swa = @intCast(f.getUint(self.key(&kb, "rope.dimension_count_swa")) orelse c.key_length_swa);
-        c.rope_neox = arch != .llama;
-        c.ctx_train = @intCast(f.getUint(self.key(&kb, "context_length")) orelse 4096);
-        c.rope_scale = 1;
-        if (f.getString(self.key(&kb, "rope.scaling.type"))) |t| {
-            if (std.mem.eql(u8, t, "linear")) {
-                c.rope_scale = @floatCast(1.0 / (f.getFloat(self.key(&kb, "rope.scaling.factor")) orelse 1));
-            } else if (!std.mem.eql(u8, t, "none")) {
-                std.log.warn("rope scaling '{s}' not implemented; long contexts may degrade", .{t});
-            }
-        }
-        c.swa_window = @intCast(f.getUint(self.key(&kb, "attention.sliding_window")) orelse 0);
-        // Gemma 3/4 local layers default to base 10000 without scaling; LFM2's
-        // windowed layers use the global RoPE.
-        c.rope_base_swa = @floatCast(f.getFloat(self.key(&kb, "rope.freq_base_swa")) orelse if (arch == .gemma3 or arch == .gemma4) 10000 else c.rope_base);
-        c.rope_scale_swa = if (arch == .lfm2) c.rope_scale else 1;
-        c.conv_kernel = @intCast(f.getUint(self.key(&kb, "shortconv.l_cache")) orelse 0);
-        c.attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim)));
-        c.embd_scale = if (arch == .gemma3 or arch == .gemma4) @sqrt(@as(f32, @floatFromInt(c.dim))) else 1;
-        c.gelu = (arch == .gemma3 or arch == .gemma4);
-        c.final_logit_softcapping = @floatCast(f.getFloat(self.key(&kb, "final_logit_softcapping")) orelse 0);
-        c.n_embd_per_layer = @intCast(f.getUint(self.key(&kb, "embedding_length_per_layer_input")) orelse 0);
-        c.shared_kv_layers = @intCast(f.getUint(self.key(&kb, "attention.shared_kv_layers")) orelse 0);
-        if (c.shared_kv_layers >= c.n_layers) return error.InvalidConfig;
-        if (arch == .gemma4) {
-            c.n_rot = @min(@as(usize, 128), c.head_dim);
-            c.n_rot_swa = @min(@as(usize, 256), c.key_length_swa);
-        }
-        c.n_experts = @intCast(f.getUint(self.key(&kb, "expert_count")) orelse f.getUint("expert_count") orelse 0);
-        c.n_experts_used = @intCast(f.getUint(self.key(&kb, "expert_used_count")) orelse f.getUint("expert_used_count") orelse @min(c.n_experts, 2));
-        c.n_shared_experts = @intCast(f.getUint(self.key(&kb, "expert_shared_count")) orelse f.getUint("expert_shared_count") orelse 0);
-        c.expert_feed_forward_length = @intCast(f.getUint(self.key(&kb, "expert_feed_forward_length")) orelse c.ffn_dim);
-        if (c.n_experts > 0 and (c.n_experts_used == 0 or c.n_experts_used > max_active_experts or c.expert_feed_forward_length == 0)) {
-            return error.InvalidConfig;
-        }
-        c.expert_weights_scale = @floatCast(f.getFloat(self.key(&kb, "expert_weights_scale")) orelse 1.0);
-        if (arch == .gemma3) {
-            // gemma_pytorch: the 27B scales queries by 1 / sqrt(dim / n_heads).
-            if (c.n_layers == 62) c.attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dim / c.n_heads)));
-        }
-        for (0..c.n_layers) |i| {
-            const kv = self.layerKvHeads(i);
-            if (kv == 0 and c.conv_kernel < 2) return error.InvalidConfig;
-            if (kv != 0 and c.n_heads % kv != 0) return error.InvalidConfig;
-        }
-        if (c.n_rot > c.head_dim or c.n_rot % 2 != 0 or c.n_rot_swa > c.key_length_swa or c.n_rot_swa % 2 != 0) return error.InvalidConfig;
+        const parsed = try config_mod.parse(&self.file);
+        self.arch_prefix = parsed.arch_prefix;
+        self.cfg = parsed.cfg;
     }
 
     /// KV heads of layer `i`; 0 marks a short-convolution layer. The GGUF
     /// value is either one integer or a per-layer array.
     fn layerKvHeads(self: *const Model, i: usize) usize {
-        var kb: [128]u8 = undefined;
-        const k = self.key(&kb, "attention.head_count_kv");
-        if (self.file.getArray(k)) |a| {
-            if (i >= a.len) return 0;
-            return switch (a.elem) {
-                .i32 => @intCast(@max(0, a.item(i32, i))),
-                .u32 => a.item(u32, i),
-                .u16 => a.item(u16, i),
-                .u8 => a.item(u8, i),
-                else => 0,
-            };
-        }
-        return @intCast(self.file.getUint(k) orelse (self.file.getUint(self.key(&kb, "attention.head_count")) orelse 0));
+        return config_mod.layerKvHeads(&self.file, self.arch_prefix, i);
     }
 
     fn layerIsSwa(self: *const Model, i: usize) bool {
-        if (self.cfg.swa_window == 0) return false;
-        var kb: [128]u8 = undefined;
-        const k = self.key(&kb, "attention.sliding_window_pattern");
-        if (self.file.getArray(k)) |a| return a.elem == .bool and i < a.len and a.item(u8, i) != 0;
-        return switch (self.cfg.arch) {
-            // Every attention layer is windowed.
-            .lfm2 => true,
-            // n - 1 local layers, then a global one (period 6 unless given).
-            .gemma3 => blk: {
-                const n = self.file.getUint(k) orelse 6;
-                break :blk n == 0 or i % n < n - 1;
-            },
-            .gemma4 => blk: {
-                const n = self.file.getUint(k) orelse break :blk false;
-                break :blk n == 0 or i % n < n - 1;
-            },
-            else => false,
-        };
+        return config_mod.layerIsSwa(&self.file, self.arch_prefix, &self.cfg, i);
     }
 
     fn layerFfnDim(self: *const Model, i: usize) usize {
-        var kb: [128]u8 = undefined;
-        const k = self.key(&kb, "feed_forward_length");
-        if (self.file.getArray(k)) |a| {
-            if (i >= a.len) return self.cfg.ffn_dim;
-            return switch (a.elem) {
-                .i32 => @intCast(@max(0, a.item(i32, i))),
-                .u32 => a.item(u32, i),
-                .u64 => a.item(u64, i),
-                .i64 => @intCast(@max(0, a.item(i64, i))),
-                else => self.cfg.ffn_dim,
-            };
-        }
-        return self.cfg.ffn_dim;
+        return config_mod.layerFfnDim(&self.file, self.arch_prefix, &self.cfg, i);
     }
 
     fn optScalar(self: *Model, name: []const u8) ?f32 {
@@ -874,7 +688,7 @@ pub const Model = struct {
 const Act = struct {
     n: usize,
     ntok: usize = 0,
-    f: []f32,
+    f: []align(64) f32,
     q8k: []quant.Q8K,
     q8b: []quant.Q8B,
     have_q8k: bool = false,
@@ -946,6 +760,25 @@ const Act = struct {
             .q8b => @ptrCast(a.q8b.ptr + t * (a.n / 32)),
         };
     }
+
+    fn gatherFrom(dst: *Act, src: *const Act, tok_indices: []const u32, kind_a: quant.ActKind, kind_b: quant.ActKind) void {
+        dst.resetDim(src.n, tok_indices.len);
+        const need_q8k = (kind_a == .q8k or kind_b == .q8k) and src.have_q8k;
+        const need_q8b = (kind_a == .q8b or kind_b == .q8b) and src.have_q8b;
+        const need_f = (kind_a == .f32 or kind_b == .f32) or
+            ((kind_a == .q8k or kind_b == .q8k) and !need_q8k) or
+            ((kind_a == .q8b or kind_b == .q8b) and !need_q8b);
+        const k_blocks = src.n / 256;
+        const b_blocks = src.n / 32;
+        for (tok_indices, 0..) |tok, dst_t| {
+            const st_t: usize = @intCast(tok);
+            if (need_f) @memcpy(dst.f[dst_t * src.n ..][0..src.n], src.f[st_t * src.n ..][0..src.n]);
+            if (need_q8k) @memcpy(dst.q8k[dst_t * k_blocks ..][0..k_blocks], src.q8k[st_t * k_blocks ..][0..k_blocks]);
+            if (need_q8b) @memcpy(dst.q8b[dst_t * b_blocks ..][0..b_blocks], src.q8b[st_t * b_blocks ..][0..b_blocks]);
+        }
+        if (need_q8k) dst.have_q8k = true;
+        if (need_q8b) dst.have_q8b = true;
+    }
 };
 
 const MatOut = struct {
@@ -970,6 +803,63 @@ inline fn storeOut(comptime acc: bool, o: *f32, v: f32) void {
 /// out[(t-t0)*ostride + (r-r0)] (+)= W[r] . act[t]
 fn rowsDot(comptime t: GgmlType, comptime acc: bool, w: *const Tensor, r0: usize, r1: usize, act: *const Act, t0: usize, t1: usize, out: [*]f32, ostride: usize) void {
     const kind = comptime quant.actKind(t);
+    if (comptime (t == .f32 or t == .f16 or t == .bf16)) {
+        if (t1 == t0 + 1) {
+            const act_ptr = act.rowPtr(kind, t0);
+            var r = r0;
+            while (r + 4 <= r1) : (r += 4) {
+                var rptrs: [4][*]const u8 = undefined;
+                inline for (0..4) |ri| rptrs[ri] = w.row(r + ri);
+                const v = quant.dotFloatRxN(t, 4, 1, rptrs, .{act_ptr}, w.cols);
+                inline for (0..4) |ri| storeOut(acc, &out[(r - r0) + ri], v[ri][0]);
+            }
+            while (r < r1) : (r += 1) {
+                const v = quant.dotN(t, 1, w.row(r), .{act_ptr}, w.cols);
+                storeOut(acc, &out[r - r0], v[0]);
+            }
+            return;
+        }
+        var ts = t0;
+        while (ts < t1) : (ts += tok_tile) {
+            const te = @min(ts + tok_tile, t1);
+            var r = r0;
+            while (r + 2 <= r1) : (r += 2) {
+                const rptrs = [2][*]const u8{ w.row(r), w.row(r + 1) };
+                var tk = ts;
+                while (tk < te) {
+                    switch (@min(te - tk, tok_group)) {
+                        inline 1...tok_group => |g| {
+                            var ptrs: [g][*]const u8 = undefined;
+                            inline for (0..g) |k| ptrs[k] = act.rowPtr(kind, tk + k);
+                            const v = quant.dotFloatRxN(t, 2, g, rptrs, ptrs, w.cols);
+                            inline for (0..g) |k| {
+                                inline for (0..2) |ri| storeOut(acc, &out[(tk + k - t0) * ostride + (r - r0) + ri], v[ri][k]);
+                            }
+                            tk += g;
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+            while (r < r1) : (r += 1) {
+                const row = w.row(r);
+                var tk = ts;
+                while (tk < te) {
+                    switch (@min(te - tk, tok_group)) {
+                        inline 1...tok_group => |g| {
+                            var ptrs: [g][*]const u8 = undefined;
+                            inline for (0..g) |k| ptrs[k] = act.rowPtr(kind, tk + k);
+                            const v = quant.dotN(t, g, row, ptrs, w.cols);
+                            inline for (0..g) |k| storeOut(acc, &out[(tk + k - t0) * ostride + (r - r0)], v[k]);
+                            tk += g;
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+        }
+        return;
+    }
     var ts = t0;
     while (ts < t1) : (ts += tok_tile) {
         const te = @min(ts + tok_tile, t1);
@@ -1040,7 +930,7 @@ fn rowsDispatch(acc: bool, w: *const Tensor, r0: usize, r1: usize, act: *const A
         return;
     }
     switch (w.typ) {
-        inline .f32, .f16, .bf16, .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q4_k, .q5_k, .q6_k => |t| {
+        inline .f32, .f16, .bf16, .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => |t| {
             if (acc) rowsDot(t, true, w, r0, r1, act, t0, t1, out, ostride) else rowsDot(t, false, w, r0, r1, act, t0, t1, out, ostride);
         },
         else => unreachable,
@@ -1495,9 +1385,14 @@ pub const State = struct {
     flash_o: []f32,
     flash_m: []f32,
     flash_l: []f32,
-    /// MoE router logits and combined expert output
+    /// MoE router logits, combined expert output, and batching scratch
     router_logits: []f32,
     moe_out: []f32,
+    moe_act: Act = undefined,
+    moe_counts: []u32 = &.{},
+    moe_offsets: []u32 = &.{},
+    moe_toks: []u32 = &.{},
+    moe_weights: []f32 = &.{},
     /// Gemma 4 Per-Layer Embeddings (PLE)
     inp_per_layer: []f32 = &.{},
     ple_proj: []f32 = &.{},
@@ -1575,6 +1470,26 @@ pub const State = struct {
             s.ple_act = try Act.init(gpa, c.n_embd_per_layer, batch_cap);
         }
         errdefer if (c.n_embd_per_layer > 0) s.ple_act.deinit(gpa);
+        s.moe_counts = &.{};
+        s.moe_offsets = &.{};
+        s.moe_toks = &.{};
+        s.moe_weights = &.{};
+        s.moe_act = .{ .n = 0, .f = &.{}, .q8k = &.{}, .q8b = &.{} };
+        errdefer {
+            if (s.moe_act.f.len > 0) s.moe_act.deinit(gpa);
+            if (s.moe_counts.len > 0) gpa.free(s.moe_counts);
+            if (s.moe_offsets.len > 0) gpa.free(s.moe_offsets);
+            if (s.moe_toks.len > 0) gpa.free(s.moe_toks);
+            if (s.moe_weights.len > 0) gpa.free(s.moe_weights);
+        }
+        if (c.n_experts > 0) {
+            const k_cap = @min(c.n_experts_used, c.n_experts);
+            s.moe_act = try Act.init(gpa, c.dim, batch_cap);
+            s.moe_counts = try gpa.alloc(u32, c.n_experts);
+            s.moe_offsets = try gpa.alloc(u32, c.n_experts + 1);
+            s.moe_toks = try gpa.alloc(u32, batch_cap * k_cap);
+            s.moe_weights = try gpa.alloc(f32, batch_cap * k_cap);
+        }
         @memset(s.conv_state, 0);
 
         s.slot_offsets = try gpa.alloc(usize, model.n_attn_layers);
@@ -1596,18 +1511,8 @@ pub const State = struct {
                     if (A.has_kv) {
                         const is_swa = A.swa and c.swa_window > 0;
                         const tiles = if (is_swa) (c.swa_window + batch_cap + kv_tile - 1) / kv_tile + 1 else s.ctx_pad / kv_tile;
-                        const k_tile_bytes: usize = switch (cache_type) {
-                            .f16 => A.head_dim * 32,
-                            .q8_0 => A.head_dim * 17,
-                            .q4_0 => A.head_dim * 9,
-                            .q2_0, .q2_k => A.head_dim * 5,
-                        };
-                        const v_tile_bytes: usize = switch (cache_type) {
-                            .f16 => A.head_dim * 32,
-                            .q8_0 => A.head_dim * 17,
-                            .q4_0, .q2_k => A.head_dim * 9,
-                            .q2_0 => A.head_dim * 5,
-                        };
+                        const k_tile_bytes = cache_type.kTileBytes(A.head_dim);
+                        const v_tile_bytes = cache_type.vTileBytes(A.head_dim);
                         const k_head_bytes = tiles * k_tile_bytes;
                         const v_head_bytes = tiles * v_tile_bytes;
                         s.slot_tiles[A.kv_slot] = tiles;
@@ -1655,6 +1560,11 @@ pub const State = struct {
         s.att.deinit(gpa);
         s.hb.deinit(gpa);
         if (s.model.cfg.n_embd_per_layer > 0) s.ple_act.deinit(gpa);
+        if (s.moe_act.f.len > 0) s.moe_act.deinit(gpa);
+        if (s.moe_counts.len > 0) gpa.free(s.moe_counts);
+        if (s.moe_offsets.len > 0) gpa.free(s.moe_offsets);
+        if (s.moe_toks.len > 0) gpa.free(s.moe_toks);
+        if (s.moe_weights.len > 0) gpa.free(s.moe_weights);
         inline for (.{ "x", "q", "k", "v", "logits", "rope_cs", "rope_cs_swa", "tmp", "gate", "conv_in", "conv_hist", "conv_state", "conv_checkpoint", "flash_o", "flash_m", "flash_l", "router_logits", "moe_out", "inp_per_layer", "ple_proj", "ple_buf" }) |name| gpa.free(@field(s, name));
         gpa.free(s.slot_offsets);
         gpa.free(s.slot_strides);
@@ -1825,18 +1735,8 @@ pub const State = struct {
                 const p = pos0 + t;
                 const tile = if (is_swa) (p / kv_tile) % w_tiles else p / kv_tile;
                 const pl = p % kv_tile;
-                const tb_k: usize = switch (s.cache_type) {
-                    .f16 => hd * 32,
-                    .q8_0 => hd * 17,
-                    .q4_0 => hd * 9,
-                    .q2_0, .q2_k => hd * 5,
-                };
-                const tb_v: usize = switch (s.cache_type) {
-                    .f16 => hd * 32,
-                    .q8_0 => hd * 17,
-                    .q4_0, .q2_k => hd * 9,
-                    .q2_0 => hd * 5,
-                };
+                const tb_k = s.cache_type.kTileBytes(hd);
+                const tb_v = s.cache_type.vTileBytes(hd);
                 for (0..A.n_kv_heads) |kh| {
                     const base_k = s.cacheIndex(A.kv_slot, kh);
                     const base_v = s.vCacheIndex(A.kv_slot, kh);
@@ -2081,14 +1981,41 @@ pub const State = struct {
         s.matmul(&.{.{ .w = &C.out_proj, .out = dst, .stride = d, .accumulate = accumulate }}, &s.xn);
     }
 
+    fn parTokens(s: *State, nt: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usize) void) void {
+        if (nt >= 4) {
+            const CtxType = @TypeOf(ctx);
+            const W = struct {
+                nt: usize,
+                inner: CtxType,
+                fn work(w: *@This(), tid: usize, nth: usize) void {
+                    const lo = (tid * w.nt) / nth;
+                    const hi = ((tid + 1) * w.nt) / nth;
+                    for (lo..hi) |t| body(w.inner, t);
+                }
+            };
+            var w: W = .{ .nt = nt, .inner = ctx };
+            s.pool.run(&w, W.work);
+        } else {
+            for (0..nt) |t| body(ctx, t);
+        }
+    }
+
     /// x += rmsnorm(tmp) * w for every token (sandwich norm residual).
     fn addNormed(s: *State, w: []const f32, nt: usize) void {
         const c = &s.model.cfg;
-        for (0..nt) |t| {
-            const y = s.tmp[t * c.dim ..][0..c.dim];
-            rmsnorm(y, y, w, c.eps);
-            for (s.x[t * c.dim ..][0..c.dim], y) |*a, b| a.* += b;
-        }
+        const Ctx = struct {
+            st: *State,
+            w: []const f32,
+            dim: usize,
+            eps: f32,
+            fn work(ctx: *@This(), t: usize) void {
+                const y = ctx.st.tmp[t * ctx.dim ..][0..ctx.dim];
+                rmsnorm(y, y, ctx.w, ctx.eps);
+                for (ctx.st.x[t * ctx.dim ..][0..ctx.dim], y) |*a, b| a.* += b;
+            }
+        };
+        var ctx: Ctx = .{ .st = s, .w = w, .dim = c.dim, .eps = c.eps };
+        s.parTokens(nt, &ctx, Ctx.work);
     }
     fn outputCoarseToFine(s: *State, t: usize) void {
         const m = s.model;
@@ -2273,6 +2200,54 @@ pub const State = struct {
         }
     }
 
+    inline fn addScaled(dst: []f32, src: []const f32, weight: f32) void {
+        const w_vec: quant.V8f = @splat(weight);
+        var d: usize = 0;
+        while (d + 8 <= dst.len) : (d += 8) {
+            const src_v: quant.V8f = src[d..][0..8].*;
+            const dst_v: quant.V8f = dst[d..][0..8].*;
+            dst[d..][0..8].* = @mulAdd(quant.V8f, w_vec, src_v, dst_v);
+        }
+        while (d < dst.len) : (d += 1) dst[d] += weight * src[d];
+    }
+
+    fn buildMoEBuckets(
+        router_logits: []const f32,
+        nt: usize,
+        n_exp: usize,
+        k_exp: usize,
+        weights_scale: f32,
+        counts: []u32,
+        offsets: []u32,
+        toks: []u32,
+        weights: []f32,
+    ) void {
+        @memset(counts[0..n_exp], 0);
+        var top_idx: [max_active_experts]usize = undefined;
+        var top_val: [max_active_experts]f32 = undefined;
+        for (0..nt) |t| {
+            const logits = router_logits[t * n_exp ..][0..n_exp];
+            ffn.routeTopK(logits, k_exp, weights_scale, top_idx[0..k_exp], top_val[0..k_exp]);
+            for (0..k_exp) |j| counts[top_idx[j]] += 1;
+        }
+        offsets[0] = 0;
+        for (0..n_exp) |e| {
+            offsets[e + 1] = offsets[e] + counts[e];
+            counts[e] = 0;
+        }
+        for (0..nt) |t| {
+            const logits = router_logits[t * n_exp ..][0..n_exp];
+            ffn.routeTopK(logits, k_exp, weights_scale, top_idx[0..k_exp], top_val[0..k_exp]);
+            for (0..k_exp) |j| {
+                const e = top_idx[j];
+                const slot = offsets[e] + counts[e];
+                counts[e] += 1;
+                toks[slot] = @intCast(t);
+                weights[slot] = top_val[j];
+            }
+        }
+    }
+
     fn forwardMoE(s: *State, moe: *const MoEFfn, ffn_norm: []const f32, post_ffn_norm: ?[]const f32, nt: usize) void {
         const c = &s.model.cfg;
         const dim = c.dim;
@@ -2290,116 +2265,140 @@ pub const State = struct {
         // Clear moe_out buffer for the batch
         @memset(s.moe_out[0 .. nt * dim], 0);
 
-        // Top-K routing buffers (supports up to max_active_experts active experts per token)
         if (k_exp > max_active_experts) return;
-        var top_idx: [max_active_experts]usize = undefined;
-        var top_val: [max_active_experts]f32 = undefined;
 
-        for (0..nt) |t| {
-            const logits = s.router_logits[t * n_exp ..][0..n_exp];
+        // 3. Group token-expert assignments into CSR buckets by expert
+        buildMoEBuckets(
+            s.router_logits,
+            nt,
+            n_exp,
+            k_exp,
+            c.expert_weights_scale,
+            s.moe_counts,
+            s.moe_offsets,
+            s.moe_toks,
+            s.moe_weights,
+        );
 
-            // 3. Find top-K experts and softmax weights for token t
-            ffn.routeTopK(logits, k_exp, c.expert_weights_scale, top_idx[0..k_exp], top_val[0..k_exp]);
+        // 4. Evaluate active experts across all assigned tokens in one batch per expert
+        for (0..n_exp) |exp_idx| {
+            const lo: usize = s.moe_offsets[exp_idx];
+            const hi: usize = s.moe_offsets[exp_idx + 1];
+            const cnt = hi - lo;
+            if (cnt == 0) continue;
 
-            // 5. Evaluate selected top-K experts for token t
-            const tok_moe_out = s.moe_out[t * dim ..][0..dim];
+            const exp = &moe.experts[exp_idx];
+            const k_gate = quant.actKind(exp.w_gate.typ);
+            const k_up = quant.actKind(exp.w_up.typ);
+            s.xn.prepare(k_gate, s.pool);
+            s.xn.prepare(k_up, s.pool);
 
-            for (0..k_exp) |j| {
-                const exp_idx = top_idx[j];
-                const weight = top_val[j];
-                const exp = &moe.experts[exp_idx];
-
-                s.xn.prepare(quant.actKind(exp.w_gate.typ), s.pool);
-                s.xn.prepare(quant.actKind(exp.w_up.typ), s.pool);
-
-                const rc = rowsChunk(ffn_dim, s.pool.nth);
+            const rc = rowsChunk(ffn_dim, s.pool.nth);
+            if (cnt == 1) {
+                const tok: usize = @intCast(s.moe_toks[lo]);
                 var fj: FfnJob = .{
                     .gate = &exp.w_gate,
                     .up = &exp.w_up,
                     .act = &s.xn,
                     .out = s.hb.f,
                     .ntok = 1,
-                    .tok_offset = t,
+                    .tok_offset = tok,
                     .rows_chunk = rc,
                     .gelu = c.gelu,
                     .chunks = .init((ffn_dim + rc - 1) / rc, 1),
                 };
                 s.pool.run(&fj, ffnWorker);
                 s.hb.resetDim(ffn_dim, 1);
-
-                // Down projection into s.tmp
                 s.matmul(&.{.{ .w = &exp.w_down, .out = s.tmp.ptr, .stride = dim, .accumulate = false }}, &s.hb);
-
-                // Accumulate scaled expert output: tok_moe_out += weight * s.tmp
-                const w_vec: quant.V8f = @splat(weight);
-                var d: usize = 0;
-                while (d + 8 <= dim) : (d += 8) {
-                    const tmp_v: quant.V8f = s.tmp[d..][0..8].*;
-                    const out_v: quant.V8f = tok_moe_out[d..][0..8].*;
-                    tok_moe_out[d..][0..8].* = @mulAdd(quant.V8f, w_vec, tmp_v, out_v);
-                }
-                while (d < dim) : (d += 1) {
-                    tok_moe_out[d] += weight * s.tmp[d];
-                }
-            }
-
-            // 6. Optional shared expert
-            if (moe.shared) |*sh| {
-                s.xn.prepare(quant.actKind(sh.w_gate.typ), s.pool);
-                s.xn.prepare(quant.actKind(sh.w_up.typ), s.pool);
-                const sh_ffn = sh.w_gate.rows;
-                const rc = rowsChunk(sh_ffn, s.pool.nth);
+                addScaled(s.moe_out[tok * dim ..][0..dim], s.tmp[0..dim], s.moe_weights[lo]);
+            } else {
+                s.moe_act.gatherFrom(&s.xn, s.moe_toks[lo..hi], k_gate, k_up);
                 var fj: FfnJob = .{
-                    .gate = &sh.w_gate,
-                    .up = &sh.w_up,
-                    .act = &s.xn,
+                    .gate = &exp.w_gate,
+                    .up = &exp.w_up,
+                    .act = &s.moe_act,
                     .out = s.hb.f,
-                    .ntok = 1,
-                    .tok_offset = t,
+                    .ntok = cnt,
+                    .tok_offset = 0,
                     .rows_chunk = rc,
                     .gelu = c.gelu,
-                    .chunks = .init((sh_ffn + rc - 1) / rc, 1),
+                    .chunks = .init((ffn_dim + rc - 1) / rc, 1),
                 };
                 s.pool.run(&fj, ffnWorker);
-                s.hb.resetDim(sh.w_down.cols, 1);
-
-                s.matmul(&.{.{ .w = &sh.w_down, .out = s.tmp.ptr, .stride = dim, .accumulate = false }}, &s.hb);
-
-                var d: usize = 0;
-                while (d + 8 <= dim) : (d += 8) {
-                    const tmp_v: quant.V8f = s.tmp[d..][0..8].*;
-                    const out_v: quant.V8f = tok_moe_out[d..][0..8].*;
-                    tok_moe_out[d..][0..8].* = tmp_v + out_v;
-                }
-                while (d < dim) : (d += 1) {
-                    tok_moe_out[d] += s.tmp[d];
+                s.hb.resetDim(ffn_dim, cnt);
+                s.matmul(&.{.{ .w = &exp.w_down, .out = s.tmp.ptr, .stride = dim, .accumulate = false }}, &s.hb);
+                for (0..cnt) |mi| {
+                    const tok: usize = @intCast(s.moe_toks[lo + mi]);
+                    addScaled(s.moe_out[tok * dim ..][0..dim], s.tmp[mi * dim ..][0..dim], s.moe_weights[lo + mi]);
                 }
             }
         }
 
-        // 7. Add MoE output into residual stream x
-        for (0..nt) |t| {
-            const x_tok = s.x[t * dim ..][0..dim];
-            const moe_tok = s.moe_out[t * dim ..][0..dim];
-            if (post_ffn_norm) |w| {
-                rmsnorm(s.tmp[0..dim], moe_tok, w, c.eps);
-                var d: usize = 0;
-                while (d + 8 <= dim) : (d += 8) {
-                    const tv: quant.V8f = s.tmp[d..][0..8].*;
-                    const xv: quant.V8f = x_tok[d..][0..8].*;
-                    x_tok[d..][0..8].* = xv + tv;
-                }
-                while (d < dim) : (d += 1) x_tok[d] += s.tmp[d];
-            } else {
-                var d: usize = 0;
-                while (d + 8 <= dim) : (d += 8) {
-                    const mv: quant.V8f = moe_tok[d..][0..8].*;
-                    const xv: quant.V8f = x_tok[d..][0..8].*;
-                    x_tok[d..][0..8].* = xv + mv;
-                }
-                while (d < dim) : (d += 1) x_tok[d] += moe_tok[d];
+        // 5. Optional shared expert batched across all nt tokens
+        if (moe.shared) |*sh| {
+            s.xn.prepare(quant.actKind(sh.w_gate.typ), s.pool);
+            s.xn.prepare(quant.actKind(sh.w_up.typ), s.pool);
+            const sh_ffn = sh.w_gate.rows;
+            const rc = rowsChunk(sh_ffn, s.pool.nth);
+            var fj: FfnJob = .{
+                .gate = &sh.w_gate,
+                .up = &sh.w_up,
+                .act = &s.xn,
+                .out = s.hb.f,
+                .ntok = nt,
+                .tok_offset = 0,
+                .rows_chunk = rc,
+                .gelu = c.gelu,
+                .chunks = .init((sh_ffn + rc - 1) / rc, 1),
+            };
+            s.pool.run(&fj, ffnWorker);
+            s.hb.resetDim(sh.w_down.cols, nt);
+            s.matmul(&.{.{ .w = &sh.w_down, .out = s.tmp.ptr, .stride = dim, .accumulate = false }}, &s.hb);
+
+            const total = nt * dim;
+            var d: usize = 0;
+            while (d + 8 <= total) : (d += 8) {
+                const tmp_v: quant.V8f = s.tmp[d..][0..8].*;
+                const out_v: quant.V8f = s.moe_out[d..][0..8].*;
+                s.moe_out[d..][0..8].* = tmp_v + out_v;
             }
+            while (d < total) : (d += 1) s.moe_out[d] += s.tmp[d];
         }
+
+        // 6. Add MoE output into residual stream x
+        const PostNorm = @TypeOf(post_ffn_norm);
+        const MoeResCtx = struct {
+            st: *State,
+            post_norm: PostNorm,
+            dim: usize,
+            eps: f32,
+            fn work(ctx: *@This(), t: usize) void {
+                const d_dim = ctx.dim;
+                const x_tok = ctx.st.x[t * d_dim ..][0..d_dim];
+                const moe_tok = ctx.st.moe_out[t * d_dim ..][0..d_dim];
+                if (ctx.post_norm) |w| {
+                    const tmp_tok = ctx.st.tmp[t * d_dim ..][0..d_dim];
+                    rmsnorm(tmp_tok, moe_tok, w, ctx.eps);
+                    var d: usize = 0;
+                    while (d + 8 <= d_dim) : (d += 8) {
+                        const tv: quant.V8f = tmp_tok[d..][0..8].*;
+                        const xv: quant.V8f = x_tok[d..][0..8].*;
+                        x_tok[d..][0..8].* = xv + tv;
+                    }
+                    while (d < d_dim) : (d += 1) x_tok[d] += tmp_tok[d];
+                } else {
+                    var d: usize = 0;
+                    while (d + 8 <= d_dim) : (d += 8) {
+                        const mv: quant.V8f = moe_tok[d..][0..8].*;
+                        const xv: quant.V8f = x_tok[d..][0..8].*;
+                        x_tok[d..][0..8].* = xv + mv;
+                    }
+                    while (d < d_dim) : (d += 1) x_tok[d] += moe_tok[d];
+                }
+            }
+        };
+        var res_ctx: MoeResCtx = .{ .st = s, .post_norm = post_ffn_norm, .dim = dim, .eps = c.eps };
+        s.parTokens(nt, &res_ctx, MoeResCtx.work);
     }
 
     fn forwardBatch(s: *State, tokens: []const u32, n_logits: usize) void {
@@ -2407,24 +2406,55 @@ pub const State = struct {
         const c = &m.cfg;
         const nt = tokens.len;
         const pos0 = s.pos;
-        for (tokens, 0..) |tok, t| {
-            const xt = s.x[t * c.dim ..][0..c.dim];
-            quant.dequantRow(m.embd.typ, m.embd.row(tok), xt);
-            if (c.embd_scale != 1) for (xt) |*v| {
-                v.* *= c.embd_scale;
-            };
-        }
+        const TokSlice = @TypeOf(tokens);
+        const EmbdCtx = struct {
+            st: *State,
+            embd: *const Tensor,
+            tokens: TokSlice,
+            dim: usize,
+            embd_scale: f32,
+            fn work(ctx: *@This(), t: usize) void {
+                const xt = ctx.st.x[t * ctx.dim ..][0..ctx.dim];
+                quant.dequantRow(ctx.embd.typ, ctx.embd.row(ctx.tokens[t]), xt);
+                if (ctx.embd_scale != 1) for (xt) |*v| {
+                    v.* *= ctx.embd_scale;
+                };
+            }
+        };
+        var embd_ctx: EmbdCtx = .{
+            .st = s,
+            .embd = &m.embd,
+            .tokens = tokens,
+            .dim = c.dim,
+            .embd_scale = c.embd_scale,
+        };
+        s.parTokens(nt, &embd_ctx, EmbdCtx.work);
         s.ropeTables(pos0, nt);
 
         // Gemma 4 Per-Layer Embeddings (PLE) input preparation
         if (m.tok_embd_per_layer) |*ple_embd| {
             const total_ple_dim = c.n_layers * c.n_embd_per_layer;
             const ple_scale = @sqrt(@as(f32, @floatFromInt(c.n_embd_per_layer)));
-            for (tokens, 0..) |tok, t| {
-                const row_slice = s.inp_per_layer[t * total_ple_dim ..][0..total_ple_dim];
-                quant.dequantRow(ple_embd.typ, ple_embd.row(tok), row_slice);
-                for (row_slice) |*v| v.* *= ple_scale;
-            }
+            const DequantCtx = struct {
+                st: *State,
+                ple_embd: @TypeOf(ple_embd),
+                tokens: TokSlice,
+                total_ple_dim: usize,
+                ple_scale: f32,
+                fn work(ctx: *@This(), t: usize) void {
+                    const row_slice = ctx.st.inp_per_layer[t * ctx.total_ple_dim ..][0..ctx.total_ple_dim];
+                    quant.dequantRow(ctx.ple_embd.typ, ctx.ple_embd.row(ctx.tokens[t]), row_slice);
+                    for (row_slice) |*v| v.* *= ctx.ple_scale;
+                }
+            };
+            var dq_ctx: DequantCtx = .{
+                .st = s,
+                .ple_embd = ple_embd,
+                .tokens = tokens,
+                .total_ple_dim = total_ple_dim,
+                .ple_scale = ple_scale,
+            };
+            s.parTokens(nt, &dq_ctx, DequantCtx.work);
 
             if (m.per_layer_model_proj) |*proj| {
                 s.xn.reset(nt);
@@ -2432,21 +2462,43 @@ pub const State = struct {
                 s.matmul(&.{.{ .w = proj, .out = s.ple_proj.ptr, .stride = total_ple_dim }}, &s.xn);
 
                 const proj_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.dim)));
-                for (s.ple_proj[0 .. nt * total_ple_dim]) |*v| v.* *= proj_scale;
-
                 const inv_sqrt2: f32 = 1.0 / @sqrt(2.0);
-                for (0..nt) |t| {
-                    for (0..c.n_layers) |il| {
-                        const prj_slice = s.ple_proj[t * total_ple_dim + il * c.n_embd_per_layer ..][0..c.n_embd_per_layer];
-                        if (m.per_layer_proj_norm) |w| {
-                            rmsnorm(prj_slice, prj_slice, w, c.eps);
-                        }
-                        const inp_slice = s.inp_per_layer[t * total_ple_dim + il * c.n_embd_per_layer ..][0..c.n_embd_per_layer];
-                        for (inp_slice, prj_slice) |*inp, prj| {
-                            inp.* = (inp.* + prj) * inv_sqrt2;
+                const ProjNorm = @TypeOf(m.per_layer_proj_norm);
+                const ProjCtx = struct {
+                    st: *State,
+                    proj_norm: ProjNorm,
+                    n_layers: usize,
+                    ple_dim: usize,
+                    total_ple_dim: usize,
+                    proj_scale: f32,
+                    inv_sqrt2: f32,
+                    eps: f32,
+                    fn work(ctx: *@This(), t: usize) void {
+                        for (0..ctx.n_layers) |il| {
+                            const off = t * ctx.total_ple_dim + il * ctx.ple_dim;
+                            const prj_slice = ctx.st.ple_proj[off..][0..ctx.ple_dim];
+                            for (prj_slice) |*v| v.* *= ctx.proj_scale;
+                            if (ctx.proj_norm) |w| {
+                                rmsnorm(prj_slice, prj_slice, w, ctx.eps);
+                            }
+                            const inp_slice = ctx.st.inp_per_layer[off..][0..ctx.ple_dim];
+                            for (inp_slice, prj_slice) |*inp, prj| {
+                                inp.* = (inp.* + prj) * ctx.inv_sqrt2;
+                            }
                         }
                     }
-                }
+                };
+                var prj_ctx: ProjCtx = .{
+                    .st = s,
+                    .proj_norm = m.per_layer_proj_norm,
+                    .n_layers = c.n_layers,
+                    .ple_dim = c.n_embd_per_layer,
+                    .total_ple_dim = total_ple_dim,
+                    .proj_scale = proj_scale,
+                    .inv_sqrt2 = inv_sqrt2,
+                    .eps = c.eps,
+                };
+                s.parTokens(nt, &prj_ctx, ProjCtx.work);
             }
         }
 
@@ -2491,49 +2543,83 @@ pub const State = struct {
                 for (0..nt) |t| @memcpy(s.xn.f[t * c.dim ..][0..c.dim], s.x[t * c.dim ..][0..c.dim]);
                 s.matmul(&.{.{ .w = gate, .out = s.ple_buf.ptr, .stride = c.n_embd_per_layer }}, &s.xn);
 
-                for (0..nt) |t| {
-                    const g_slice = s.ple_buf[t * c.n_embd_per_layer ..][0..c.n_embd_per_layer];
-                    const inp_slice = s.inp_per_layer[t * total_ple_dim + il * c.n_embd_per_layer ..][0..c.n_embd_per_layer];
-                    gelu_mul(g_slice, g_slice, inp_slice);
-                }
+                const GeluCtx = struct {
+                    st: *State,
+                    il: usize,
+                    ple_dim: usize,
+                    total_ple_dim: usize,
+                    fn work(ctx: *@This(), t: usize) void {
+                        const g_slice = ctx.st.ple_buf[t * ctx.ple_dim ..][0..ctx.ple_dim];
+                        const inp_slice = ctx.st.inp_per_layer[t * ctx.total_ple_dim + ctx.il * ctx.ple_dim ..][0..ctx.ple_dim];
+                        gelu_mul(g_slice, g_slice, inp_slice);
+                    }
+                };
+                var g_ctx: GeluCtx = .{
+                    .st = s,
+                    .il = il,
+                    .ple_dim = c.n_embd_per_layer,
+                    .total_ple_dim = total_ple_dim,
+                };
+                s.parTokens(nt, &g_ctx, GeluCtx.work);
 
                 if (L.proj) |*proj| {
                     s.ple_act.reset(nt);
                     for (0..nt) |t| @memcpy(s.ple_act.f[t * c.n_embd_per_layer ..][0..c.n_embd_per_layer], s.ple_buf[t * c.n_embd_per_layer ..][0..c.n_embd_per_layer]);
                     s.matmul(&.{.{ .w = proj, .out = s.tmp.ptr, .stride = c.dim }}, &s.ple_act);
 
-                    if (L.per_layer_post_norm) |w| {
-                        for (0..nt) |t| {
-                            const p_tok = s.tmp[t * c.dim ..][0..c.dim];
-                            rmsnorm(p_tok, p_tok, w, c.eps);
+                    const PostNorm = @TypeOf(L.per_layer_post_norm);
+                    const PostCtx = struct {
+                        st: *State,
+                        post_norm: PostNorm,
+                        dim: usize,
+                        eps: f32,
+                        fn work(ctx: *@This(), t: usize) void {
+                            const p_tok = ctx.st.tmp[t * ctx.dim ..][0..ctx.dim];
+                            if (ctx.post_norm) |w| {
+                                rmsnorm(p_tok, p_tok, w, ctx.eps);
+                            }
+                            const x_tok = ctx.st.x[t * ctx.dim ..][0..ctx.dim];
+                            var d: usize = 0;
+                            while (d + 8 <= ctx.dim) : (d += 8) {
+                                const xv: V8f = x_tok[d..][0..8].*;
+                                const pv: V8f = p_tok[d..][0..8].*;
+                                x_tok[d..][0..8].* = xv + pv;
+                            }
+                            while (d < ctx.dim) : (d += 1) x_tok[d] += p_tok[d];
                         }
-                    }
-
-                    for (0..nt) |t| {
-                        const x_tok = s.x[t * c.dim ..][0..c.dim];
-                        const p_tok = s.tmp[t * c.dim ..][0..c.dim];
-                        var d: usize = 0;
-                        while (d + 8 <= c.dim) : (d += 8) {
-                            const xv: V8f = x_tok[d..][0..8].*;
-                            const pv: V8f = p_tok[d..][0..8].*;
-                            x_tok[d..][0..8].* = xv + pv;
-                        }
-                        while (d < c.dim) : (d += 1) x_tok[d] += p_tok[d];
-                    }
+                    };
+                    var p_ctx: PostCtx = .{
+                        .st = s,
+                        .post_norm = L.per_layer_post_norm,
+                        .dim = c.dim,
+                        .eps = c.eps,
+                    };
+                    s.parTokens(nt, &p_ctx, PostCtx.work);
                 }
             }
 
             if (L.layer_output_scale) |scale| {
-                for (0..nt) |t| {
-                    const x_tok = s.x[t * c.dim ..][0..c.dim];
-                    const sv: V8f = @splat(scale);
-                    var d: usize = 0;
-                    while (d + 8 <= c.dim) : (d += 8) {
-                        const xv: V8f = x_tok[d..][0..8].*;
-                        x_tok[d..][0..8].* = xv * sv;
+                const ScaleCtx = struct {
+                    st: *State,
+                    scale: f32,
+                    dim: usize,
+                    fn work(ctx: *@This(), t: usize) void {
+                        const x_tok = ctx.st.x[t * ctx.dim ..][0..ctx.dim];
+                        const sv: V8f = @splat(ctx.scale);
+                        var d: usize = 0;
+                        while (d + 8 <= ctx.dim) : (d += 8) {
+                            const xv: V8f = x_tok[d..][0..8].*;
+                            x_tok[d..][0..8].* = xv * sv;
+                        }
+                        while (d < ctx.dim) : (d += 1) x_tok[d] *= ctx.scale;
                     }
-                    while (d < c.dim) : (d += 1) x_tok[d] *= scale;
-                }
+                };
+                var s_ctx: ScaleCtx = .{
+                    .st = s,
+                    .scale = scale,
+                    .dim = c.dim,
+                };
+                s.parTokens(nt, &s_ctx, ScaleCtx.work);
             }
         }
         s.pos += nt;
@@ -2602,4 +2688,49 @@ pub const State = struct {
         return s.forwardN(tokens, 1);
     }
 };
+
+test "Act.gatherFrom preserves pre-quantized rows and buildMoEBuckets groups tokens by expert" {
+    const gpa = std.testing.allocator;
+
+    var src = try Act.init(gpa, 256, 4);
+    defer src.deinit(gpa);
+    var dst = try Act.init(gpa, 256, 4);
+    defer dst.deinit(gpa);
+
+    src.reset(4);
+    for (0..4) |t| {
+        const val: f32 = @floatFromInt(t + 1);
+        @memset(src.f[t * 256 ..][0..256], val);
+    }
+    src.quantRows(.q8k, 0, 4);
+    src.have_q8k = true;
+
+    const subset = [_]u32{ 3, 1 };
+    dst.gatherFrom(&src, &subset, .q8k, .q8k);
+    try std.testing.expectEqual(@as(usize, 2), dst.ntok);
+    try std.testing.expect(dst.have_q8k);
+    try std.testing.expect(!dst.have_q8b);
+    try std.testing.expectEqualDeep(src.q8k[3], dst.q8k[0]);
+    try std.testing.expectEqualDeep(src.q8k[1], dst.q8k[1]);
+
+    // 3 tokens, 4 experts, top-2 routing
+    // tok 0 -> exp 2, 0; tok 1 -> exp 0, 3; tok 2 -> exp 2, 1
+    const router_logits = [_]f32{
+        2.0, -5.0, 4.0, -5.0, // tok 0: top2 = (2, 0)
+        3.0, -5.0, -5.0, 1.0, // tok 1: top2 = (0, 3)
+        -5.0, 1.5, 2.5, -5.0, // tok 2: top2 = (2, 1)
+    };
+    var counts: [4]u32 = undefined;
+    var offsets: [5]u32 = undefined;
+    var toks: [6]u32 = undefined;
+    var weights: [6]f32 = undefined;
+    State.buildMoEBuckets(&router_logits, 3, 4, 2, 1.0, &counts, &offsets, &toks, &weights);
+
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3, 5, 6 }, &offsets);
+    // Expert 0 has tokens {0, 1}; Expert 1 has {2}; Expert 2 has {0, 2}; Expert 3 has {1}.
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, toks[offsets[0]..offsets[1]]);
+    try std.testing.expectEqualSlices(u32, &.{2}, toks[offsets[1]..offsets[2]]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, toks[offsets[2]..offsets[3]]);
+    try std.testing.expectEqualSlices(u32, &.{1}, toks[offsets[3]..offsets[4]]);
+}
 

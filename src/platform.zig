@@ -52,6 +52,14 @@ pub const win = if (is_windows) struct {
         HandlerRoutine: ?*const fn (u32) callconv(.winapi) i32,
         Add: i32,
     ) callconv(.winapi) i32;
+
+    pub extern "ws2_32" fn setsockopt(
+        s: HANDLE,
+        level: i32,
+        optname: i32,
+        optval: [*]const u8,
+        optlen: i32,
+    ) callconv(.winapi) i32;
 } else struct {};
 
 pub fn mapFileReadOnly(handle: std.Io.File.Handle, size: usize) ![]align(std.heap.page_size_min) const u8 {
@@ -64,7 +72,9 @@ pub fn mapFileReadOnly(handle: std.Io.File.Handle, size: usize) ![]align(std.hea
         const byte_ptr: [*]align(std.heap.page_size_min) const u8 = @ptrCast(@alignCast(ptr));
         return byte_ptr[0..size];
     } else {
-        return posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, handle, 0);
+        const region = try posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, handle, 0);
+        if (@hasDecl(posix.MADV, "SEQUENTIAL")) posix.madvise(@constCast(region.ptr), size, posix.MADV.SEQUENTIAL) catch {};
+        return region;
     }
 }
 
@@ -104,5 +114,30 @@ pub fn freeAnonymous(slice: []align(std.heap.page_size_min) u8) void {
 pub fn setupCtrlHandler(handler: *const fn (u32) callconv(.winapi) i32) void {
     if (is_windows) {
         _ = win.SetConsoleCtrlHandler(handler, 1);
+    }
+}
+
+pub fn setSocketTimeouts(handle: std.Io.net.Socket.Handle, recv_sec: u32, send_sec: u32) void {
+    if (is_windows) {
+        const sol_socket: i32 = 0xFFFF;
+        const so_rcvtimeo: i32 = 0x1006;
+        const so_sndtimeo: i32 = 0x1005;
+        if (recv_sec > 0) {
+            const ms: u32 = recv_sec *| 1000;
+            _ = win.setsockopt(@ptrCast(handle), sol_socket, so_rcvtimeo, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+        }
+        if (send_sec > 0) {
+            const ms: u32 = send_sec *| 1000;
+            _ = win.setsockopt(@ptrCast(handle), sol_socket, so_sndtimeo, std.mem.asBytes(&ms).ptr, @sizeOf(u32));
+        }
+    } else if (@hasDecl(posix, "SO") and @hasDecl(posix, "SOL") and @hasDecl(posix, "timeval")) {
+        if (@hasDecl(posix.SO, "RCVTIMEO") and recv_sec > 0) {
+            const tv: posix.timeval = .{ .sec = @intCast(recv_sec), .usec = 0 };
+            posix.setsockopt(handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        }
+        if (@hasDecl(posix.SO, "SNDTIMEO") and send_sec > 0) {
+            const tv: posix.timeval = .{ .sec = @intCast(send_sec), .usec = 0 };
+            posix.setsockopt(handle, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        }
     }
 }

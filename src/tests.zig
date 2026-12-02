@@ -3,6 +3,8 @@ test {
     _ = @import("quant.zig");
     _ = @import("repack.zig");
     _ = @import("rope.zig");
+    _ = @import("config.zig");
+    _ = @import("kv_quant.zig");
     _ = @import("attention.zig");
     _ = @import("ffn.zig");
     _ = @import("model.zig");

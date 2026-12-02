@@ -49,6 +49,8 @@ pub fn precomputeRopeTable(table: []f32, freqs: []const f32, pos0: usize, ntok: 
     }
 }
 
+const V8f = @Vector(8, f32);
+
 /// Applies 2D rotary embedding in-place to vector `v` of length (n_heads * hd).
 /// Supports both NeoX style (split halves: [0..half] and [half..n_rot]) and
 /// standard interleaved style (pairs: 2*i and 2*i+1).
@@ -58,13 +60,31 @@ pub fn applyRope(v: []f32, cs: []const f32, hd: usize, n_rot: usize, rope_neox: 
     var h: usize = 0;
     while (h < v.len) : (h += hd) {
         const x = v[h..][0..hd];
-        for (0..half) |i| {
-            const ia = if (rope_neox) i else 2 * i;
-            const ib = if (rope_neox) i + half else 2 * i + 1;
-            const a = x[ia];
-            const b = x[ib];
-            x[ia] = a * cs[i] - b * cs[half + i];
-            x[ib] = a * cs[half + i] + b * cs[i];
+        if (rope_neox) {
+            var i: usize = 0;
+            while (i + 8 <= half) : (i += 8) {
+                const a: V8f = x[i..][0..8].*;
+                const b: V8f = x[half + i ..][0..8].*;
+                const c: V8f = cs[i..][0..8].*;
+                const s: V8f = cs[half + i ..][0..8].*;
+                x[i..][0..8].* = @mulAdd(V8f, a, c, -(b * s));
+                x[half + i ..][0..8].* = @mulAdd(V8f, a, s, b * c);
+            }
+            while (i < half) : (i += 1) {
+                const a = x[i];
+                const b = x[half + i];
+                x[i] = a * cs[i] - b * cs[half + i];
+                x[half + i] = a * cs[half + i] + b * cs[i];
+            }
+        } else {
+            for (0..half) |i| {
+                const ia = 2 * i;
+                const ib = 2 * i + 1;
+                const a = x[ia];
+                const b = x[ib];
+                x[ia] = a * cs[i] - b * cs[half + i];
+                x[ib] = a * cs[half + i] + b * cs[i];
+            }
         }
     }
 }
@@ -111,4 +131,45 @@ test "RoPE mathematical reference and NTK-aware frequency scaling" {
     for (v) |x| norm_after += x * x;
 
     try std.testing.expectApproxEqRel(norm_before, norm_after, 1e-4);
+}
+
+test "applyRope NeoX SIMD matches scalar reference for aligned and tail lengths" {
+    const cases = [_]struct { hd: usize, n_rot: usize }{
+        .{ .hd = 128, .n_rot = 128 },
+        .{ .hd = 32, .n_rot = 20 },
+    };
+    var prng = std.Random.DefaultPrng.init(99);
+    for (cases) |tc| {
+        const half = tc.n_rot / 2;
+        var freqs: [64]f32 = undefined;
+        ropeFreqs(10000.0, 1.0, null, freqs[0..half]);
+        var table: [128]f32 = undefined;
+        precomputeRopeTable(table[0..tc.n_rot], freqs[0..half], 7, 1, tc.n_rot);
+
+        const total = 2 * tc.hd;
+        var v_simd: [256]f32 = undefined;
+        var v_ref: [256]f32 = undefined;
+        for (0..total) |idx| {
+            const val = prng.random().floatNorm(f32);
+            v_simd[idx] = val;
+            v_ref[idx] = val;
+        }
+
+        applyRope(v_simd[0..total], table[0..tc.n_rot], tc.hd, tc.n_rot, true);
+
+        // Scalar reference for NeoX
+        var h: usize = 0;
+        while (h < total) : (h += tc.hd) {
+            const xr = v_ref[h..][0..tc.hd];
+            for (0..half) |i| {
+                const a = xr[i];
+                const b = xr[i + half];
+                xr[i] = a * table[i] - b * table[half + i];
+                xr[i + half] = a * table[half + i] + b * table[i];
+            }
+        }
+        for (0..total) |idx| {
+            try std.testing.expectApproxEqAbs(v_ref[idx], v_simd[idx], 1e-5);
+        }
+    }
 }

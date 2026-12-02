@@ -434,19 +434,19 @@ pub const Tokenizer = struct {
         return a.rank < b.rank or (a.rank == b.rank and a.left < b.left);
     }
 
-    fn heapPush(heap: *std.ArrayList(BpeHeapItem), item: BpeHeapItem, gpa: Allocator) !void {
+    fn heapPush(comptime T: type, comptime better: fn (T, T) bool, heap: *std.ArrayList(T), item: T, gpa: Allocator) !void {
         try heap.append(gpa, item);
         var i = heap.items.len - 1;
         while (i > 0) {
             const parent = (i - 1) / 2;
-            if (bpeHeapLess(heap.items[i], heap.items[parent])) {
-                std.mem.swap(BpeHeapItem, &heap.items[i], &heap.items[parent]);
+            if (better(heap.items[i], heap.items[parent])) {
+                std.mem.swap(T, &heap.items[i], &heap.items[parent]);
                 i = parent;
             } else break;
         }
     }
 
-    fn heapPop(heap: *std.ArrayList(BpeHeapItem)) ?BpeHeapItem {
+    fn heapPop(comptime T: type, comptime better: fn (T, T) bool, heap: *std.ArrayList(T)) ?T {
         if (heap.items.len == 0) return null;
         const top = heap.items[0];
         const last = heap.pop() orelse unreachable;
@@ -457,10 +457,10 @@ pub const Tokenizer = struct {
                 var smallest = i;
                 const left = 2 * i + 1;
                 const right = 2 * i + 2;
-                if (left < heap.items.len and bpeHeapLess(heap.items[left], heap.items[smallest])) smallest = left;
-                if (right < heap.items.len and bpeHeapLess(heap.items[right], heap.items[smallest])) smallest = right;
+                if (left < heap.items.len and better(heap.items[left], heap.items[smallest])) smallest = left;
+                if (right < heap.items.len and better(heap.items[right], heap.items[smallest])) smallest = right;
                 if (smallest != i) {
-                    std.mem.swap(BpeHeapItem, &heap.items[i], &heap.items[smallest]);
+                    std.mem.swap(T, &heap.items[i], &heap.items[smallest]);
                     i = smallest;
                 } else break;
             }
@@ -512,7 +512,7 @@ pub const Tokenizer = struct {
 
         for (0..n - 1) |idx| {
             if (self.merges.get(pairKey(nodes[idx].val, nodes[idx + 1].val))) |m| {
-                try heapPush(&heap, .{
+                try heapPush(BpeHeapItem, bpeHeapLess, &heap, .{
                     .rank = m.rank,
                     .id = m.id,
                     .left = @intCast(idx),
@@ -521,7 +521,7 @@ pub const Tokenizer = struct {
             }
         }
 
-        while (heapPop(&heap)) |item| {
+        while (heapPop(BpeHeapItem, bpeHeapLess, &heap)) |item| {
             if (nodes[item.left].deleted or nodes[item.right].deleted) continue;
             if (nodes[item.left].next != item.right) continue;
 
@@ -540,7 +540,7 @@ pub const Tokenizer = struct {
             // Check new adjacent pair on the left
             if (nodes[item.left].prev) |prev_id| {
                 if (self.merges.get(pairKey(nodes[prev_id].val, nodes[item.left].val))) |m_prev| {
-                    try heapPush(&heap, .{
+                    try heapPush(BpeHeapItem, bpeHeapLess, &heap, .{
                         .rank = m_prev.rank,
                         .id = m_prev.id,
                         .left = prev_id,
@@ -552,7 +552,7 @@ pub const Tokenizer = struct {
             // Check new adjacent pair on the right
             if (nodes[item.left].next) |next_id| {
                 if (self.merges.get(pairKey(nodes[item.left].val, nodes[next_id].val))) |m_next| {
-                    try heapPush(&heap, .{
+                    try heapPush(BpeHeapItem, bpeHeapLess, &heap, .{
                         .rank = m_next.rank,
                         .id = m_next.id,
                         .left = item.left,
@@ -605,20 +605,111 @@ pub const Tokenizer = struct {
             try syms.append(gpa, .{ .a = k, .b = k + l });
             k += l;
         }
-        while (syms.items.len > 1) {
-            var best_score: f32 = -std.math.inf(f32);
-            var best_at: ?usize = null;
-            for (0..syms.items.len - 1) |q| {
-                if (self.map.get(s[syms.items[q].a..syms.items[q + 1].b])) |id| {
-                    if (self.scores[id] > best_score) {
-                        best_score = self.scores[id];
-                        best_at = q;
+        if (syms.items.len <= 16) {
+            while (syms.items.len > 1) {
+                var best_score: f32 = -std.math.inf(f32);
+                var best_at: ?usize = null;
+                for (0..syms.items.len - 1) |q| {
+                    if (self.map.get(s[syms.items[q].a..syms.items[q + 1].b])) |id| {
+                        if (self.scores[id] > best_score) {
+                            best_score = self.scores[id];
+                            best_at = q;
+                        }
                     }
                 }
+                const q = best_at orelse break;
+                syms.items[q].b = syms.items[q + 1].b;
+                _ = syms.orderedRemove(q + 1);
             }
-            const q = best_at orelse break;
-            syms.items[q].b = syms.items[q + 1].b;
-            _ = syms.orderedRemove(q + 1);
+        } else {
+            const SpmNode = struct {
+                a: usize,
+                b: usize,
+                prev: ?u32,
+                next: ?u32,
+                deleted: bool,
+            };
+            const SpmHeapItem = struct {
+                score: f32,
+                left: u32,
+                right: u32,
+                len: usize,
+            };
+            const spmBetter = struct {
+                fn less(a: SpmHeapItem, b: SpmHeapItem) bool {
+                    if (a.score != b.score) return a.score > b.score;
+                    return a.left < b.left;
+                }
+                fn pushCand(
+                    tok: *const Tokenizer,
+                    str: []const u8,
+                    nodes_arr: []const SpmNode,
+                    h: *std.ArrayList(SpmHeapItem),
+                    left: u32,
+                    right: u32,
+                    alloc: Allocator,
+                ) !void {
+                    if (tok.map.get(str[nodes_arr[left].a..nodes_arr[right].b])) |id| {
+                        const sc = tok.scores[id];
+                        if (sc > -std.math.inf(f32)) {
+                            try heapPush(SpmHeapItem, less, h, .{
+                                .score = sc,
+                                .left = left,
+                                .right = right,
+                                .len = nodes_arr[right].b - nodes_arr[left].a,
+                            }, alloc);
+                        }
+                    }
+                }
+            };
+
+            const n = syms.items.len;
+            const nodes = try gpa.alloc(SpmNode, n);
+            defer gpa.free(nodes);
+            for (syms.items, 0..) |sym, idx| {
+                nodes[idx] = .{
+                    .a = sym.a,
+                    .b = sym.b,
+                    .prev = if (idx > 0) @intCast(idx - 1) else null,
+                    .next = if (idx + 1 < n) @intCast(idx + 1) else null,
+                    .deleted = false,
+                };
+            }
+
+            var heap: std.ArrayList(SpmHeapItem) = .empty;
+            defer heap.deinit(gpa);
+            try heap.ensureTotalCapacity(gpa, n * 2);
+
+            for (0..n - 1) |idx| {
+                try spmBetter.pushCand(self, s, nodes, &heap, @intCast(idx), @intCast(idx + 1), gpa);
+            }
+
+            while (heapPop(SpmHeapItem, spmBetter.less, &heap)) |item| {
+                if (nodes[item.left].deleted or nodes[item.right].deleted) continue;
+                if (nodes[item.left].next != item.right) continue;
+                if ((nodes[item.right].b - nodes[item.left].a) != item.len) continue;
+
+                nodes[item.left].b = nodes[item.right].b;
+                nodes[item.right].deleted = true;
+                const nxt = nodes[item.right].next;
+                nodes[item.left].next = nxt;
+                if (nxt) |nxt_id| {
+                    nodes[nxt_id].prev = item.left;
+                }
+
+                if (nodes[item.left].prev) |prev_id| {
+                    try spmBetter.pushCand(self, s, nodes, &heap, prev_id, item.left, gpa);
+                }
+                if (nodes[item.left].next) |next_id| {
+                    try spmBetter.pushCand(self, s, nodes, &heap, item.left, next_id, gpa);
+                }
+            }
+
+            syms.clearRetainingCapacity();
+            var cur: ?u32 = 0;
+            while (cur) |idx| : (cur = nodes[idx].next) {
+                try syms.append(gpa, .{ .a = nodes[idx].a, .b = nodes[idx].b });
+            }
         }
         for (syms.items) |sym| {
             if (self.map.get(s[sym.a..sym.b])) |id| {
@@ -984,4 +1075,69 @@ test "BPE priority queue breaks equal-rank ties strictly left-to-right" {
     try std.testing.expectEqual(@as(u32, 11), syms.items[0]); // BAA
     try std.testing.expectEqual(@as(u32, 1), syms.items[1]); // A
     try std.testing.expectEqual(@as(u32, 3), syms.items[2]); // C
+}
+
+test "encodeSpm O(N log N) priority queue matches O(N^2) reference and tie-breaking" {
+    const gpa = std.testing.allocator;
+
+    const pieces = [_][]const u8{ "a", "b", "c", "x", "aa", "ba", "ac", "ab", "aaa", "baa", "aaab", "aba", "xx" };
+    var scores = [_]f32{ 0.0, 0.0, 0.0, 0.0, 10.0, 8.0, 7.0, 5.0, 10.0, 9.0, 12.0, 6.0, -std.math.inf(f32) };
+
+    var map: std.StringHashMapUnmanaged(u32) = .empty;
+    defer map.deinit(gpa);
+    for (pieces, 0..) |p, idx| try map.put(gpa, p, @intCast(idx));
+
+    var tok: Tokenizer = .{
+        .kind = .spm,
+        .vocab = &pieces,
+        .types = &.{},
+        .scores = &scores,
+        .map = map,
+        .piece_off = &.{},
+        .piece_buf = &.{},
+        .specials = &.{},
+        .eog = &.{},
+        .add_space_prefix = false,
+    };
+    tok.byte_tok['a'] = 0;
+    tok.byte_tok['b'] = 1;
+    tok.byte_tok['c'] = 2;
+    tok.byte_tok['x'] = 3;
+
+    const input = "baaabaaaabaaaacbaaaabaaxxx"; // > 16 UTF-8 symbols, overlapping equal-score merges + -inf pair
+    var got: std.ArrayList(u32) = .empty;
+    defer got.deinit(gpa);
+    try tok.encodeSpm(gpa, input, true, &got);
+
+    // Inline O(N^2) reference implementation
+    const RefSym = struct { a: usize, b: usize };
+    var ref_syms: std.ArrayList(RefSym) = .empty;
+    defer ref_syms.deinit(gpa);
+    for (0..input.len) |i| try ref_syms.append(gpa, .{ .a = i, .b = i + 1 });
+    while (ref_syms.items.len > 1) {
+        var best_score: f32 = -std.math.inf(f32);
+        var best_at: ?usize = null;
+        for (0..ref_syms.items.len - 1) |q| {
+            if (tok.map.get(input[ref_syms.items[q].a..ref_syms.items[q + 1].b])) |id| {
+                if (tok.scores[id] > best_score) {
+                    best_score = tok.scores[id];
+                    best_at = q;
+                }
+            }
+        }
+        const q = best_at orelse break;
+        ref_syms.items[q].b = ref_syms.items[q + 1].b;
+        _ = ref_syms.orderedRemove(q + 1);
+    }
+    var expected: std.ArrayList(u32) = .empty;
+    defer expected.deinit(gpa);
+    for (ref_syms.items) |sym| {
+        if (tok.map.get(input[sym.a..sym.b])) |id| {
+            try expected.append(gpa, id);
+        } else for (input[sym.a..sym.b]) |c| {
+            if (tok.byte_tok[c]) |t| try expected.append(gpa, t);
+        }
+    }
+
+    try std.testing.expectEqualSlices(u32, expected.items, got.items);
 }

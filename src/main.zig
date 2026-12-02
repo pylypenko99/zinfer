@@ -15,11 +15,11 @@ const usage =
     \\usage: zinfer -m MODEL.gguf [options]
     \\
     \\  -p, --prompt TEXT     prompt text (special tokens like <|eot_id|> are parsed)
-    \\  -f, --file PATH       read prompt from file
+    \\  -f, --file PATH       read prompt from file (use '-' for stdin)
     \\  -n, --predict N       max tokens to generate (default: 256 for prompt, unlimited for --chat; -1 or 0 = unlimited)
     \\  --chat                interactive chat using the model's chat template
     \\  -s, --system TEXT     system message for --chat
-    \\  --no-think            start assistant turns with an empty think block (Qwen3, LFM3)
+    \\  --no-think            start assistant turns with an empty think block (Qwen3, LFM2.5)
     \\  -t, --threads N       worker threads (default: physical cores)
     \\  -c, --ctx N           context length (default: min(4096, trained))
     \\  -b, --batch N         prompt batch size (default 512)
@@ -51,8 +51,11 @@ const usage =
     \\  --no-adaptive-draft   disable real-time dynamic draft length adaptation
     \\
     \\  --server              run OpenAI / llama.cpp-compatible HTTP server
+    \\  --host IP             server bind address (default 0.0.0.0; implies --server)
     \\  --port N              server port (default 8080; implies --server)
+    \\  --stop TEXT           stop sequence (repeatable, max 8)
     \\  --json                enforce valid JSON object output (grammar-constrained decoding)
+    \\  --json-any            enforce any valid JSON value output (object, array, primitive)
     \\  --no-prune            keep full lm_head matmul (for A/B comparison)
     \\  --no-repack           keep GGUF row layout (per-row kernels; for A/B comparison)
     \\  --cache f16|q8_0|q4_0|q2_0|q2_k K/V cache format; q4_0 (3.6x),
@@ -91,8 +94,12 @@ const Args = struct {
     chat: bool = false,
     no_think: bool = false,
     json: bool = false,
+    json_any: bool = false,
     server: bool = false,
+    host: []const u8 = "0.0.0.0",
     port: u16 = 8080,
+    stop_seqs: [gen_mod.max_stop_seqs][]const u8 = undefined,
+    n_stops: usize = 0,
     draft: usize = 0,
     draft_model: ?[]const u8 = null,
     draft_adaptive: bool = true,
@@ -205,8 +212,20 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             a.draft_adaptive = true;
         } else if (r.is(&.{"--server"})) {
             a.server = true;
+        } else if (r.is(&.{"--host"})) {
+            a.host = r.str();
+            a.server = true;
+        } else if (r.is(&.{"--stop"})) {
+            const s = r.str();
+            if (s.len > 0) {
+                if (a.n_stops >= gen_mod.max_stop_seqs) fail("at most {d} --stop sequences supported", .{gen_mod.max_stop_seqs});
+                a.stop_seqs[a.n_stops] = s;
+                a.n_stops += 1;
+            }
         } else if (r.is(&.{"--json"})) {
             a.json = true;
+        } else if (r.is(&.{"--json-any"})) {
+            a.json_any = true;
         } else if (r.is(&.{"--port"})) {
             a.server = true;
             const p = std.math.cast(u16, r.uint()) orelse fail("port out of range (1-65535)", .{});
@@ -277,11 +296,13 @@ fn samplingParams(cli: SamplingArgs, f: *const gguf.File, default_seed: u64) sam
     };
 }
 
-/// Best-effort stdout sink for Gen.run: a closed stdout must not abort generation.
+/// Best-effort UTF-8 buffered stdout sink for Gen.run: a closed stdout must not abort generation.
 const Out = struct {
     w: *std.Io.Writer,
     verbose: bool = false,
-    pub fn emit(o: Out, bytes: []const u8) !void {
+    utf8: gen_mod.Utf8StreamBuf = .{},
+
+    fn emitRaw(o: *Out, bytes: []const u8) !void {
         o.w.writeAll(bytes) catch |err| {
             if (o.verbose and err != error.BrokenPipe) {
                 std.debug.print("\n[warning: stdout write failed: {s}]\n", .{@errorName(err)});
@@ -292,6 +313,14 @@ const Out = struct {
                 std.debug.print("\n[warning: stdout flush failed: {s}]\n", .{@errorName(err)});
             }
         };
+    }
+
+    pub fn emit(o: *Out, bytes: []const u8) !void {
+        try o.utf8.feed(bytes, o, emitRaw);
+    }
+
+    pub fn flush(o: *Out) !void {
+        try o.utf8.flush(o, emitRaw);
     }
 };
 
@@ -405,7 +434,7 @@ pub fn main(init: std.process.Init) !void {
 
     var out_buf: [4096]u8 = undefined;
     var stdout: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
-    const out: Out = .{ .w = &stdout.interface, .verbose = args.verbose };
+    var out: Out = .{ .w = &stdout.interface, .verbose = args.verbose };
     var gen: gen_mod.Gen = .{
         .gpa = gpa,
         .io = io,
@@ -416,15 +445,21 @@ pub fn main(init: std.process.Init) !void {
         .draft_adaptive = args.draft_adaptive,
         .draft_st = if (draft_st) |*d| d else null,
         .draft_smp = if (draft_smp) |*d| d else null,
+        .stop_seqs = args.stop_seqs[0..args.n_stops],
     };
     defer gen.deinit();
 
-    if (args.json) gen.json_validator = gen_mod.grammar_mod.JsonValidator.initObjectOnly();
+    if (args.json_any) {
+        gen.json_validator = gen_mod.grammar_mod.JsonValidator.initAny();
+    } else if (args.json) {
+        gen.json_validator = gen_mod.grammar_mod.JsonValidator.initObjectOnly();
+    }
 
     if (args.bench) |b| return bench(gpa, io, &st, b[0], b[1]);
     if (args.server) {
         const model_name = std.fs.path.stem(args.model.?);
         return server_mod.run(gpa, io, &gen, .{
+            .host = args.host,
             .port = args.port,
             .model_id = model_name,
             .no_think = args.no_think,
@@ -592,7 +627,7 @@ pub fn main(init: std.process.Init) !void {
             first = false;
             std.debug.print("\x1b[1;35mAssistant>\x1b[0m ", .{});
             gen_mod.interrupted.store(false, .monotonic);
-            pending = gen.run(tokens.items, cur_n_predict, out) catch |e| blk: {
+            pending = gen.run(tokens.items, cur_n_predict, &out) catch |e| blk: {
                 if (e != error.ContextFull) return e;
                 std.debug.print("\n[context full: pos {d}/{d}. Attempting context shift...]\n", .{ st.pos, st.ctx });
                 if (gen.cached.items.len > 64) {
@@ -621,7 +656,7 @@ pub fn main(init: std.process.Init) !void {
                     try shifted.appendSlice(gpa, gen.cached.items[tail_start..]);
                     try shifted.appendSlice(gpa, tokens.items);
                     gen.reset();
-                    break :blk gen.run(shifted.items, cur_n_predict, out) catch |e2| {
+                    break :blk gen.run(shifted.items, cur_n_predict, &out) catch |e2| {
                         std.debug.print("\n[StreamingLLM context shift failed: {s}. Use /reset or /clear to restart]\n", .{@errorName(e2)});
                         first = true;
                         pending = null;
@@ -632,6 +667,7 @@ pub fn main(init: std.process.Init) !void {
                     continue;
                 }
             };
+            try out.flush();
             try out.emit("\n");
             std.debug.print("\x1b[2;37m[{d} tokens in cache, pos {d}/{d}]\x1b[0m\n", .{ gen.cached.items.len, st.pos, st.ctx });
         }
@@ -650,10 +686,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const prompt = if (args.prompt_file) |p|
-        try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20))
-    else
-        args.prompt orelse fail("no prompt: use -p, -f or --chat", .{});
+    const prompt = if (args.prompt_file) |p| blk: {
+        if (std.mem.eql(u8, p, "-")) {
+            var stdin_buf: [64 * 1024]u8 = undefined;
+            var stdin_r = std.Io.File.stdin().reader(io, &stdin_buf);
+            break :blk try stdin_r.interface.allocRemaining(gpa, .limited(64 << 20));
+        }
+        break :blk try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20));
+    } else args.prompt orelse fail("no prompt: use -p, -f or --chat", .{});
     defer if (args.prompt_file != null) gpa.free(prompt);
     try tok.encode(gpa, prompt, true, true, &tokens);
     if (args.verbose) std.debug.print("prompt tokens: {any}\n", .{tokens.items});
@@ -675,7 +715,8 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.emit(prompt);
-    _ = try gen.runPrompt(tokens.items, args.n_predict orelse 256, out);
+    _ = try gen.runPrompt(tokens.items, args.n_predict orelse 256, &out);
+    try out.flush();
 
     if (args.prompt_cache) |cp| {
         if (args.prompt_cache_all) {
