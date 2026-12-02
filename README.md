@@ -97,7 +97,7 @@ zig build -Doptimize=fast
 # Крос-компіляція під Windows (автономний .exe без зовнішніх бібліотек)
 zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Запуск набору 70 автоматичних юніт-тестів
+# Запуск набору 81 автоматичного юніт-тесту
 zig test -Osafe -mcpu=native src/tests.zig
 ```
 
@@ -224,7 +224,7 @@ src/
 ├── grammar.zig     # FSM-валідатор JSON для маскування логітів
 ├── sampler.zig     # SIMD argmax, температура, top-k/top-p, min-p, DRY, XTC
 ├── tokenizer.zig   # Byte-BPE / SentencePiece з min-heap чергою та Unicode
-└── tests.zig       # Комплексний набір юніт-тестів (70 тестів)
+└── tests.zig       # Комплексний набір юніт-тестів (81 тест)
 ```
 
 ---
@@ -233,11 +233,11 @@ src/
 
 Коректність обчислень регулярно звіряється токен-у-токен:
 * Жадібний вивід (`--temp 0`) збігається з `llama.cpp` на моделях Llama-3.2, Gemma 4, Qwen3 та LFM3.
-* Всі 70 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, Q2_K/Q3_K x8 репакінг, чат-шаблони, HTTP/SSE валідацію, злиття BPE та квантизацію:
+* Всі 81 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, Q2_K/Q3_K x8 репакінг, чат-шаблони, HTTP/SSE валідацію, злиття BPE та квантизацію:
 
 ```sh
 $ zig test -Osafe -mcpu=native src/tests.zig
-All 70 tests passed.
+All 81 tests passed.
 ```
 
 ---

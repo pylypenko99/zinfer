@@ -127,3 +127,44 @@ pub fn setupCtrlHandler(handler: *const fn (u32) callconv(.winapi) i32) void {
         _ = win.SetConsoleCtrlHandler(handler, 1);
     }
 }
+
+test "platform anonymous mmap and read-only file mapping round-trip" {
+    const io = std.testing.io;
+    const page = std.heap.pageSize();
+
+    // 0-byte no-op
+    const empty_anon = try allocAnonymous(0);
+    try std.testing.expectEqual(@as(usize, 0), empty_anon.len);
+    freeAnonymous(empty_anon);
+    adviseDontNeed(empty_anon);
+    adviseRandom(empty_anon);
+
+    // 2-page read/write + madvise helpers on aligned and unaligned sub-slices
+    const anon = try allocAnonymous(2 * page);
+    defer freeAnonymous(anon);
+    @memset(anon, 0x5A);
+    anon[0] = 0xA5;
+    anon[anon.len - 1] = 0x3C;
+    try std.testing.expectEqual(@as(u8, 0xA5), anon[0]);
+    try std.testing.expectEqual(@as(u8, 0x5A), anon[page]);
+    try std.testing.expectEqual(@as(u8, 0x3C), anon[anon.len - 1]);
+    adviseRandom(anon[7 .. page + 13]);
+    adviseDontNeed(anon[page - 3 .. page + 5]); // spans less than a page cleanly
+    adviseDontNeed(anon[page..]);
+
+    // mapFileReadOnly + unmapFile over a temporary file
+    const path = "test_platform_mmap.tmp";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    var payload: [8192]u8 = undefined;
+    for (&payload, 0..) |*b, idx| b.* = @truncate(idx * 13 + 7);
+    {
+        const wf = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer wf.close(io);
+        try wf.writeStreamingAll(io, &payload);
+    }
+    const rf = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer rf.close(io);
+    const mapped = try mapFileReadOnly(rf.handle, payload.len);
+    defer unmapFile(mapped);
+    try std.testing.expectEqualSlices(u8, &payload, mapped);
+}

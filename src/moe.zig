@@ -321,3 +321,180 @@ test "Act.gatherFrom preserves pre-quantized rows and buildMoEBuckets groups tok
     try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, toks[offsets[2]..offsets[3]]);
     try std.testing.expectEqualSlices(u32, &.{1}, toks[offsets[3]..offsets[4]]);
 }
+
+test "forwardMoE computes routed + sigmoid-gated shared expert + post_ffn_norm accurately" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try Pool.create(gpa, io, 1, false);
+    defer pool.destroy(gpa);
+
+    const dim: usize = 16;
+    const ffn_dim: usize = 8;
+    const sh_dim: usize = 8;
+    const n_exp: usize = 2;
+    const k_exp: usize = 1;
+    const nt: usize = 2;
+    const eps: f32 = 1e-5;
+
+    var x = [_]f32{
+        1.0,  -0.5, 0.25, 0.75, -1.0, 0.5,  0.2, -0.3, 0.4,  0.1, -0.2, 0.6,  -0.8, 0.3,  -0.1, 0.9,
+        -0.7, 1.2,  -0.4, 0.3,  0.8,  -0.6, 0.1, 0.5,  -0.2, 0.9, 0.3,  -0.5, 0.6,  -0.4, 0.7,  -0.2,
+    };
+    const orig_x = x;
+
+    var ffn_norm: [dim]f32 = @splat(1.0);
+    var post_norm: [dim]f32 = undefined;
+    for (0..dim) |i| post_norm[i] = 0.8 + 0.02 * @as(f32, @floatFromInt(i));
+
+    var w_router: [n_exp * dim]f32 = undefined;
+    for (0..dim) |c| {
+        w_router[0 * dim + c] = x[0 * dim + c];
+        w_router[1 * dim + c] = x[1 * dim + c];
+    }
+
+    var w_gate0: [ffn_dim * dim]f32 = undefined;
+    var w_up0: [ffn_dim * dim]f32 = undefined;
+    var w_down0: [dim * ffn_dim]f32 = undefined;
+    var w_gate1: [ffn_dim * dim]f32 = undefined;
+    var w_up1: [ffn_dim * dim]f32 = undefined;
+    var w_down1: [dim * ffn_dim]f32 = undefined;
+    var w_sh_gate: [sh_dim * dim]f32 = undefined;
+    var w_sh_up: [sh_dim * dim]f32 = undefined;
+    var w_sh_down: [dim * sh_dim]f32 = undefined;
+    var shared_gate_vec: [dim]f32 = undefined;
+
+    for (0..ffn_dim * dim) |i| {
+        const fi: f32 = @floatFromInt(i);
+        w_gate0[i] = @sin(fi * 0.13) * 0.2;
+        w_up0[i] = @cos(fi * 0.17) * 0.2;
+        w_gate1[i] = @cos(fi * 0.11) * 0.2;
+        w_up1[i] = @sin(fi * 0.19) * 0.2;
+        w_sh_gate[i] = @sin(fi * 0.23) * 0.15;
+        w_sh_up[i] = @cos(fi * 0.29) * 0.15;
+    }
+    for (0..dim * ffn_dim) |i| {
+        const fi: f32 = @floatFromInt(i);
+        w_down0[i] = @sin(fi * 0.07) * 0.2;
+        w_down1[i] = @cos(fi * 0.09) * 0.2;
+        w_sh_down[i] = @sin(fi * 0.15) * 0.25;
+    }
+    for (0..dim) |i| shared_gate_vec[i] = if (i < 4) 0.8 else -0.3;
+
+    const mkTensor = struct {
+        fn make(data: []const f32, r: usize, c: usize) Tensor {
+            return .{ .typ = .f32, .data = @ptrCast(data.ptr), .rows = r, .cols = c, .row_bytes = c * @sizeOf(f32), .x8 = false };
+        }
+    }.make;
+
+    var experts = [_]Expert{
+        .{ .w_gate = mkTensor(&w_gate0, ffn_dim, dim), .w_up = mkTensor(&w_up0, ffn_dim, dim), .w_down = mkTensor(&w_down0, dim, ffn_dim) },
+        .{ .w_gate = mkTensor(&w_gate1, ffn_dim, dim), .w_up = mkTensor(&w_up1, ffn_dim, dim), .w_down = mkTensor(&w_down1, dim, ffn_dim) },
+    };
+    const moe_ffn: MoEFfn = .{
+        .router = mkTensor(&w_router, n_exp, dim),
+        .experts = &experts,
+        .shared = .{ .w_gate = mkTensor(&w_sh_gate, sh_dim, dim), .w_up = mkTensor(&w_sh_up, sh_dim, dim), .w_down = mkTensor(&w_sh_down, dim, sh_dim) },
+        .shared_gate = &shared_gate_vec,
+    };
+
+    var xn = try Act.init(gpa, dim, nt);
+    defer xn.deinit(gpa);
+    var hb = try Act.init(gpa, @max(ffn_dim, sh_dim), nt);
+    defer hb.deinit(gpa);
+    var moe_act = try Act.init(gpa, dim, nt);
+    defer moe_act.deinit(gpa);
+
+    var tmp: [nt * dim]f32 = undefined;
+    var router_logits: [nt * n_exp]f32 = undefined;
+    var moe_out: [nt * dim]f32 = undefined;
+    var moe_counts: [n_exp]u32 = undefined;
+    var moe_offsets: [n_exp + 1]u32 = undefined;
+    var moe_toks: [nt * k_exp]u32 = undefined;
+    var moe_weights: [nt * k_exp]f32 = undefined;
+    var moe_tmp_idx: [nt * k_exp]u32 = undefined;
+    var moe_tmp_w: [nt * k_exp]f32 = undefined;
+
+    forwardMoE(.{
+        .pool = pool,
+        .dim = dim,
+        .ffn_dim = ffn_dim,
+        .n_exp = n_exp,
+        .k_exp = k_exp,
+        .eps = eps,
+        .gelu = false,
+        .expert_weights_scale = 1.0,
+        .norm_topk_prob = true,
+        .x = &x,
+        .xn = &xn,
+        .hb = &hb,
+        .tmp = &tmp,
+        .router_logits = &router_logits,
+        .moe_out = &moe_out,
+        .moe_act = &moe_act,
+        .moe_counts = &moe_counts,
+        .moe_offsets = &moe_offsets,
+        .moe_toks = &moe_toks,
+        .moe_weights = &moe_weights,
+        .moe_tmp_idx = &moe_tmp_idx,
+        .moe_tmp_w = &moe_tmp_w,
+    }, &moe_ffn, &ffn_norm, &post_norm, nt);
+
+    const exp_wg = [_][]const f32{ &w_gate0, &w_gate1 };
+    const exp_wu = [_][]const f32{ &w_up0, &w_up1 };
+    const exp_wd = [_][]const f32{ &w_down0, &w_down1 };
+
+    for (0..nt) |t| {
+        const xt = orig_x[t * dim ..][0..dim];
+        var xn_ref: [dim]f32 = undefined;
+        matmul_mod.rmsnorm(&xn_ref, xt, &ffn_norm, eps);
+
+        var rl: [n_exp]f32 = undefined;
+        for (0..n_exp) |e| {
+            var s: f64 = 0;
+            for (0..dim) |c| s += @as(f64, w_router[e * dim + c]) * @as(f64, xn_ref[c]);
+            rl[e] = @floatCast(s);
+        }
+        const win_e: usize = if (rl[0] >= rl[1]) 0 else 1;
+
+        var h_exp: [ffn_dim]f32 = undefined;
+        for (0..ffn_dim) |r| {
+            var g: f64 = 0;
+            var u: f64 = 0;
+            for (0..dim) |c| {
+                g += @as(f64, exp_wg[win_e][r * dim + c]) * @as(f64, xn_ref[c]);
+                u += @as(f64, exp_wu[win_e][r * dim + c]) * @as(f64, xn_ref[c]);
+            }
+            const gv: f32 = @floatCast(g);
+            h_exp[r] = (gv / (1.0 + @exp(-gv))) * @as(f32, @floatCast(u));
+        }
+
+        var h_sh: [sh_dim]f32 = undefined;
+        for (0..sh_dim) |r| {
+            var g: f64 = 0;
+            var u: f64 = 0;
+            for (0..dim) |c| {
+                g += @as(f64, w_sh_gate[r * dim + c]) * @as(f64, xn_ref[c]);
+                u += @as(f64, w_sh_up[r * dim + c]) * @as(f64, xn_ref[c]);
+            }
+            const gv: f32 = @floatCast(g);
+            h_sh[r] = (gv / (1.0 + @exp(-gv))) * @as(f32, @floatCast(u));
+        }
+        var sh_dot: f64 = 0;
+        for (0..dim) |c| sh_dot += @as(f64, shared_gate_vec[c]) * @as(f64, xn_ref[c]);
+        const sg: f32 = 1.0 / (1.0 + @exp(-@as(f32, @floatCast(sh_dot))));
+        for (&h_sh) |*v| v.* *= sg;
+
+        var comb: [dim]f32 = undefined;
+        for (0..dim) |d| {
+            var acc: f64 = 0;
+            for (0..ffn_dim) |r| acc += @as(f64, exp_wd[win_e][d * ffn_dim + r]) * @as(f64, h_exp[r]);
+            for (0..sh_dim) |r| acc += @as(f64, w_sh_down[d * sh_dim + r]) * @as(f64, h_sh[r]);
+            comb[d] = @floatCast(acc);
+        }
+        var normed: [dim]f32 = undefined;
+        matmul_mod.rmsnorm(&normed, &comb, &post_norm, eps);
+        for (0..dim) |d| {
+            try std.testing.expectApproxEqAbs(xt[d] + normed[d], x[t * dim + d], 1e-4);
+        }
+    }
+}

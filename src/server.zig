@@ -1306,3 +1306,145 @@ test "extractTextContent and parseStopSeqs handle strings and arrays" {
     try std.testing.expectEqual(@as(usize, 1), single.len);
     try std.testing.expectEqualStrings("DONE", single[0]);
 }
+
+test "appendChatMessages validates message shapes and handleConnection handles HTTP routes & timeout" {
+    const gpa = std.testing.allocator;
+    const sampler_mod = @import("sampler.zig");
+
+    // 1. appendChatMessages validation
+    {
+        var w: Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        var cw: chat_mod.Writer = .{ .gpa = gpa, .buf = &buf, .tpl = .chatml };
+        defer cw.deinit();
+
+        var p_ok = try std.json.parseFromSlice(std.json.Value, gpa, "[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":null},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}]", .{});
+        defer p_ok.deinit();
+        try std.testing.expect(try appendChatMessages(gpa, &w.writer, &cw, p_ok.value.array.items, "messages"));
+        try std.testing.expect(buf.items.len > 0);
+
+        for ([_][]const u8{
+            "[\"bad\"]",
+            "[{\"content\":\"no role\"}]",
+            "[{\"role\":\"\",\"content\":\"empty role\"}]",
+            "[{\"role\":\"user\"}]",
+            "[{\"role\":\"user\",\"content\":123}]",
+        }) |bad_json| {
+            var ew: Io.Writer.Allocating = .init(gpa);
+            defer ew.deinit();
+            var pb = try std.json.parseFromSlice(std.json.Value, gpa, bad_json, .{});
+            defer pb.deinit();
+            try std.testing.expect(!(try appendChatMessages(gpa, &ew.writer, &cw, pb.value.array.items, "messages")));
+            try std.testing.expect(std.mem.indexOf(u8, ew.writer.buffered(), "400 Bad Request") != null);
+        }
+    }
+
+    // 2. handleConnection over local loopback socket pairs (OPTIONS, /health, /props, 404, 400, 408)
+    {
+        const io = std.testing.io;
+        var smp = try sampler_mod.Sampler.init(gpa, 8, .{});
+        defer smp.deinit(gpa);
+        var vocab_arr = [_][]const u8{ "<|im_start|>", "<|im_end|>", "a" };
+        var map: std.StringHashMapUnmanaged(u32) = .empty;
+        defer map.deinit(gpa);
+        for (vocab_arr, 0..) |v, idx| try map.put(gpa, v, @intCast(idx));
+        const tok: Tokenizer = .{
+            .kind = .bpe,
+            .vocab = &vocab_arr,
+            .types = &.{},
+            .map = map,
+            .piece_off = &.{},
+            .piece_buf = &.{},
+            .specials = &.{},
+            .eog = &.{},
+        };
+        var model: @import("model.zig").Model = undefined;
+        model.cfg.ctx_train = 512;
+        var st: @import("model.zig").State = undefined;
+        st.model = &model;
+        st.ctx = 256;
+        var g: gen_mod.Gen = .{ .gpa = gpa, .io = io, .st = &st, .tok = &tok, .smp = &smp };
+        defer g.deinit();
+
+        const bind_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+        var srv = try bind_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        const cfg: ServerConfig = .{ .model_id = "unit-test-model", .timeout_sec = 1 };
+
+        const cases = [_]struct { req: []const u8, expect: []const u8 }{
+            .{
+                .req = "OPTIONS /v1/models HTTP/1.1\r\nHost: localhost\r\nAccess-Control-Request-Headers: X-Foo, Content-Type\r\n\r\n",
+                .expect = "Access-Control-Allow-Headers: X-Foo, Content-Type\r\n",
+            },
+            .{
+                .req = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                .expect = "{\"status\":\"ok\"}",
+            },
+            .{
+                .req = "GET /props HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                .expect = "\"n_ctx\":256",
+            },
+            .{
+                .req = "GET /unknown HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                .expect = "404 Not Found",
+            },
+            .{
+                .req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{bad",
+                .expect = "400 Bad Request",
+            },
+        };
+
+        for (cases) |tc| {
+            var client = try srv.socket.address.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            var accepted = try srv.accept(io);
+            defer accepted.close(io);
+
+            var cw_buf: [512]u8 = undefined;
+            var cw = client.writer(io, &cw_buf);
+            try cw.interface.writeAll(tc.req);
+            try cw.interface.flush();
+
+            try handleConnection(gpa, io, &accepted, &g, cfg);
+
+            var resp_buf: [2048]u8 = undefined;
+            var total: usize = 0;
+            while (total < resp_buf.len) {
+                var bufs = [_][]u8{resp_buf[total..]};
+                const n = try client.read(io, &bufs);
+                if (n == 0) break;
+                total += n;
+                if (std.mem.indexOf(u8, resp_buf[0..total], tc.expect) != null) break;
+            }
+            try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..total], tc.expect) != null);
+        }
+
+        // Idle partial-header client receives 408 Request Timeout
+        {
+            var client = try srv.socket.address.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            var accepted = try srv.accept(io);
+            defer accepted.close(io);
+
+            var cw_buf: [64]u8 = undefined;
+            var cw = client.writer(io, &cw_buf);
+            try cw.interface.writeAll("GET /health HTTP/1.1\r\n");
+            try cw.interface.flush();
+
+            try handleConnection(gpa, io, &accepted, &g, cfg);
+
+            var resp_buf: [512]u8 = undefined;
+            var total: usize = 0;
+            while (total < resp_buf.len) {
+                var bufs = [_][]u8{resp_buf[total..]};
+                const n = try client.read(io, &bufs);
+                if (n == 0) break;
+                total += n;
+                if (std.mem.indexOf(u8, resp_buf[0..total], "408 Request Timeout") != null) break;
+            }
+            try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..total], "408 Request Timeout") != null);
+        }
+    }
+}

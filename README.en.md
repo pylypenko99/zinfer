@@ -97,7 +97,7 @@ zig build -Doptimize=fast
 # Cross-compile for Windows (standalone .exe, zero dependencies)
 zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Run test suite (70 unit tests)
+# Run test suite (81 unit tests)
 zig test -Osafe -mcpu=native src/tests.zig
 ```
 
@@ -224,7 +224,7 @@ src/
 ├── grammar.zig     # Zero-alloc FSM JSON validator for logit masking
 ├── sampler.zig     # SIMD argmax, temperature, top-k/top-p, min-p, DRY, XTC
 ├── tokenizer.zig   # Byte-BPE / SentencePiece with min-heap priority queue & Unicode
-└── tests.zig       # Unified test runner (70 tests)
+└── tests.zig       # Unified test runner (81 tests)
 ```
 
 ---
@@ -233,11 +233,11 @@ src/
 
 Deterministic token-for-token verification is performed across architectures:
 * Greedy decoding (`--temp 0`) strictly matches `llama.cpp` on Llama-3.2, Gemma 4, Qwen3, and LFM3.
-* All 70 unit tests pass with zero warnings:
+* All 81 unit tests pass with zero warnings:
 
 ```sh
 $ zig test -Osafe -mcpu=native src/tests.zig
-All 70 tests passed.
+All 81 tests passed.
 ```
 
 ---

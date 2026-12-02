@@ -268,3 +268,120 @@ pub fn outputCoarseToFineBatch(
         pool.run(&f_job, prunedFineWorker);
     }
 }
+
+test "softcapV8 and applySoftcap match tanh softcap and preserve -inf" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try Pool.create(gpa, io, 2, false);
+    defer pool.destroy(gpa);
+
+    const cap: f32 = 30.0;
+    const neg_inf = -std.math.inf(f32);
+    const input = [_]f32{ -1000.0, -45.0, -3.5, 0.0, 1.25, 25.0, 1000.0, neg_inf, 2.0, -0.5, 10.0, -10.0, neg_inf };
+    var out = input;
+
+    const v8_arr: [8]f32 = softcapV8(input[0..8].*, cap);
+    for (0..8) |i| {
+        if (input[i] != neg_inf) {
+            const expected = cap * std.math.tanh(input[i] / cap);
+            try std.testing.expectApproxEqAbs(expected, v8_arr[i], 1e-4);
+        }
+    }
+
+    applySoftcap(pool, &out, cap);
+    for (input, 0..) |x, i| {
+        if (x == neg_inf) {
+            try std.testing.expectEqual(neg_inf, out[i]);
+        } else {
+            const expected = cap * std.math.tanh(x / cap);
+            try std.testing.expectApproxEqAbs(expected, out[i], 1e-4);
+        }
+    }
+}
+
+test "buildOutputCoarse and outputCoarseToFineBatch select planted top groups across pruned vocabulary" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try Pool.create(gpa, io, 2, false);
+    defer pool.destroy(gpa);
+
+    const vocab: usize = 4800; // 600 groups (> 512 + 64 candidates -> exercises pruning)
+    const dim: usize = 64;
+    const n_groups = vocab / 8;
+    const nb = dim / 32;
+    const row_q_bytes = nb * @sizeOf(quant.BlockQ8_0);
+
+    // Build source weights in .q8_0: baseline small noise, row 13 strong for tok 0, row 4795 strong for tok 1
+    const raw_q = try gpa.alloc(u8, vocab * row_q_bytes);
+    defer gpa.free(raw_q);
+    var act = try Act.init(gpa, dim, 2);
+    defer act.deinit(gpa);
+    act.reset(2);
+    for (0..dim) |c| {
+        act.f[c] = 1.0; // tok 0
+        act.f[dim + c] = if (c < 32) -1.0 else 1.0; // tok 1
+    }
+
+    const gbytes = repack.groupBytes(.q8_0, dim);
+    const x8_w = try gpa.alignedAlloc(u8, .@"64", n_groups * gbytes);
+    defer gpa.free(x8_w);
+
+    for (0..vocab) |r| {
+        for (0..nb) |bi| {
+            const blk: *quant.BlockQ8_0 = @ptrCast(@alignCast(raw_q.ptr + r * row_q_bytes + bi * @sizeOf(quant.BlockQ8_0)));
+            if (r == 13) {
+                blk.d = @floatCast(0.25);
+                @memset(&blk.qs, 80); // huge positive for tok 0
+            } else if (r == 4795) {
+                blk.d = @floatCast(0.25);
+                @memset(&blk.qs, if (bi == 0) -80 else 80); // huge positive for tok 1
+            } else {
+                blk.d = @floatCast(0.05);
+                for (0..32) |k| blk.qs[k] = if ((r + k) % 2 == 0) -10 else 8; // slightly negative dot
+            }
+        }
+    }
+
+    const wt_src: Tensor = .{ .typ = .q8_0, .data = raw_q.ptr, .rows = vocab, .cols = dim, .row_bytes = row_q_bytes, .x8 = false };
+    var rptrs: [8][*]const u8 = undefined;
+    for (0..n_groups) |g| {
+        for (0..8) |r| rptrs[r] = wt_src.row(g * 8 + r);
+        repack.repackGroup(.q8_0, rptrs, nb, x8_w.ptr + g * gbytes);
+    }
+    const wt_x8: Tensor = .{ .typ = .q8_0, .data = x8_w.ptr, .rows = vocab, .cols = dim, .row_bytes = gbytes, .x8 = true };
+
+    const cbytes = repack.coarseGroupBytes(dim);
+    const coarse = try gpa.alignedAlloc(u8, .@"32", n_groups * cbytes);
+    defer gpa.free(coarse);
+    const build_scratch = try gpa.alloc(f32, pool.nth * 8 * dim);
+    defer gpa.free(build_scratch);
+    buildOutputCoarse(pool, &wt_src, coarse.ptr, cbytes, build_scratch);
+
+    const coarse_scores = try gpa.alloc(f32, 2 * n_groups);
+    defer gpa.free(coarse_scores);
+    const cands = try gpa.alloc(u32, 512 + 64);
+    defer gpa.free(cands);
+    const logits = try gpa.alloc(f32, 2 * vocab);
+    defer gpa.free(logits);
+
+    outputCoarseToFineBatch(pool, &wt_x8, coarse, cbytes, &act, coarse_scores, cands, logits, vocab, 2, 30.0);
+
+    // Argmax of tok 0 is row 13 (fixed group), tok 1 is row 4795 (group 599 selected by heap)
+    var best0: usize = 0;
+    var best1: usize = 0;
+    for (0..vocab) |r| {
+        if (logits[r] > logits[best0]) best0 = r;
+        if (logits[vocab + r] > logits[vocab + best1]) best1 = r;
+    }
+    try std.testing.expectEqual(@as(usize, 13), best0);
+    try std.testing.expectEqual(@as(usize, 4795), best1);
+    try std.testing.expect(std.math.isFinite(logits[13]) and logits[13] <= 30.0);
+    try std.testing.expect(std.math.isFinite(logits[vocab + 4795]) and logits[vocab + 4795] <= 30.0);
+
+    // At least one group must have been pruned (-inf)
+    var pruned_count: usize = 0;
+    for (logits[0..vocab]) |v| {
+        if (v == -std.math.inf(f32)) pruned_count += 1;
+    }
+    try std.testing.expect(pruned_count >= (n_groups - (512 + 64)) * 8);
+}

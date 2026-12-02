@@ -1147,3 +1147,255 @@ pub const State = struct {
         return s.forwardN(tokens, 1);
     }
 };
+
+test "State.forwardN matches sequential forward across attention and Gemma4 V-norm/RoPE" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try Pool.create(gpa, io, 2, false);
+    defer pool.destroy(gpa);
+
+    const dim: usize = 32;
+    const n_heads: usize = 2;
+    const n_kv: usize = 1;
+    const hd: usize = 16;
+    const q_dim: usize = n_heads * hd;
+    const kv_dim: usize = n_kv * hd;
+    const ffn_dim: usize = 32;
+    const vocab: usize = 32;
+
+    var embd_w: [vocab * dim]f32 = undefined;
+    var out_w: [vocab * dim]f32 = undefined;
+    var wq_w: [q_dim * dim]f32 = undefined;
+    var wk_w: [kv_dim * dim]f32 = undefined;
+    var wv_w: [kv_dim * dim]f32 = undefined;
+    var wo_w: [dim * q_dim]f32 = undefined;
+    var wg_w: [ffn_dim * dim]f32 = undefined;
+    var wu_w: [ffn_dim * dim]f32 = undefined;
+    var wd_w: [dim * ffn_dim]f32 = undefined;
+
+    for (&embd_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.11) * 0.3;
+    for (&out_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.07) * 0.2;
+    for (&wq_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.2;
+    for (&wk_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.17) * 0.2;
+    for (&wv_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.19) * 0.2;
+    for (&wo_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.23) * 0.2;
+    for (&wg_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.29) * 0.2;
+    for (&wu_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.31) * 0.2;
+    for (&wd_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.37) * 0.2;
+
+    var ones32: [dim]f32 = @splat(1.0);
+    var norm16: [hd]f32 = undefined;
+    for (&norm16, 0..) |*v, i| v.* = 0.8 + 0.02 * @as(f32, @floatFromInt(i));
+
+    const mk = struct {
+        fn t(buf: []const f32, r: usize, c: usize) Tensor {
+            return .{ .typ = .f32, .data = @ptrCast(buf.ptr), .rows = r, .cols = c, .row_bytes = c * @sizeOf(f32), .x8 = false };
+        }
+    }.t;
+
+    for ([_]Arch{ .llama, .gemma4 }) |arch| {
+        var inv_freq: [8]f32 = undefined;
+        if (arch == .gemma4) {
+            rope_mod.ropeFreqsDim(10000.0, 1.0, null, hd, &inv_freq);
+        } else {
+            rope_mod.ropeFreqs(10000.0, 1.0, null, &inv_freq);
+        }
+        var layers = [_]Layer{.{
+            .attn_norm = &ones32,
+            .ffn_norm = &ones32,
+            .post_mix_norm = if (arch == .gemma4) &ones32 else null,
+            .post_ffn_norm = if (arch == .gemma4) &ones32 else null,
+            .mixer = .{ .attention = .{
+                .wq = mk(&wq_w, q_dim, dim),
+                .wk = mk(&wk_w, kv_dim, dim),
+                .wv = mk(&wv_w, kv_dim, dim),
+                .wo = mk(&wo_w, dim, q_dim),
+                .q_norm = if (arch == .gemma4) &norm16 else null,
+                .k_norm = if (arch == .gemma4) &norm16 else null,
+                .n_kv_heads = n_kv,
+                .kv_slot = 0,
+                .head_dim = hd,
+                .q_dim = q_dim,
+                .kv_dim = kv_dim,
+                .attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
+                .n_rot = hd,
+            } },
+            .ffn = .{ .dense = .{
+                .w_gate = mk(&wg_w, ffn_dim, dim),
+                .w_up = mk(&wu_w, ffn_dim, dim),
+                .w_down = mk(&wd_w, dim, ffn_dim),
+            } },
+        }};
+        const model: Model = .{
+            .file = undefined,
+            .cfg = .{
+                .arch = arch,
+                .dim = dim,
+                .n_layers = 1,
+                .n_heads = n_heads,
+                .n_kv_heads = n_kv,
+                .head_dim = hd,
+                .q_dim = q_dim,
+                .kv_dim = kv_dim,
+                .ffn_dim = ffn_dim,
+                .vocab = vocab,
+                .eps = 1e-5,
+                .rope_base = 10000.0,
+                .rope_scale = 1.0,
+                .n_rot = hd,
+                .rope_neox = true,
+                .ctx_train = 64,
+                .key_length_swa = hd,
+                .n_rot_swa = hd,
+                .final_logit_softcapping = if (arch == .gemma4) 30.0 else 0,
+                .gelu = (arch == .gemma4),
+            },
+            .embd = mk(&embd_w, vocab, dim),
+            .output = mk(&out_w, vocab, dim),
+            .out_norm = &ones32,
+            .layers = &layers,
+            .inv_freq = &inv_freq,
+            .n_attn_layers = 1,
+            .n_conv_layers = 0,
+        };
+
+        var st_batch = try State.init(gpa, &model, pool, 64, 16, .f16);
+        defer st_batch.deinit();
+        var st_seq = try State.init(gpa, &model, pool, 64, 16, .f16);
+        defer st_seq.deinit();
+
+        const empty = try st_batch.forwardN(&.{}, 0);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+
+        const toks = [_]u32{ 1, 5, 3, 7 };
+        const batch_logits = try st_batch.forwardN(&toks, toks.len);
+        for (toks, 0..) |tok, idx| {
+            const seq_logits = try st_seq.forward(&.{tok});
+            for (seq_logits, batch_logits[idx * vocab ..][0..vocab]) |a, b| {
+                try std.testing.expectApproxEqAbs(a, b, 1e-4);
+            }
+        }
+    }
+}
+
+test "State shortConv forwardN, rewind, and convCheckpointState/truncate stay consistent" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try Pool.create(gpa, io, 1, false);
+    defer pool.destroy(gpa);
+
+    const dim: usize = 16;
+    const hd: usize = 8;
+    const ffn_dim: usize = 16;
+    const vocab: usize = 16;
+    const taps: usize = 4;
+
+    var embd_w: [vocab * dim]f32 = undefined;
+    var out_w: [vocab * dim]f32 = undefined;
+    var in_proj_w: [3 * dim * dim]f32 = undefined;
+    var out_proj_w: [dim * dim]f32 = undefined;
+    var kernel_w: [taps * dim]f32 = undefined;
+    var wg_w: [ffn_dim * dim]f32 = undefined;
+    var wu_w: [ffn_dim * dim]f32 = undefined;
+    var wd_w: [dim * ffn_dim]f32 = undefined;
+
+    for (&embd_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.3;
+    for (&out_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.09) * 0.2;
+    for (&in_proj_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.07) * 0.2;
+    for (&out_proj_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.11) * 0.2;
+    for (&kernel_w, 0..) |*v, i| v.* = 0.2 + @sin(@as(f32, @floatFromInt(i)) * 0.15) * 0.15;
+    for (&wg_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.17) * 0.2;
+    for (&wu_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.21) * 0.2;
+    for (&wd_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.25) * 0.2;
+
+    var ones16: [dim]f32 = @splat(1.0);
+    var inv_freq: [4]f32 = undefined;
+    rope_mod.ropeFreqs(10000.0, 1.0, null, &inv_freq);
+
+    const mk = struct {
+        fn t(buf: []const f32, r: usize, c: usize) Tensor {
+            return .{ .typ = .f32, .data = @ptrCast(buf.ptr), .rows = r, .cols = c, .row_bytes = c * @sizeOf(f32), .x8 = false };
+        }
+    }.t;
+
+    var layers = [_]Layer{.{
+        .attn_norm = &ones16,
+        .ffn_norm = &ones16,
+        .mixer = .{ .shortconv = .{
+            .in_proj = mk(&in_proj_w, 3 * dim, dim),
+            .out_proj = mk(&out_proj_w, dim, dim),
+            .kernel = &kernel_w,
+            .slot = 0,
+        } },
+        .ffn = .{ .dense = .{
+            .w_gate = mk(&wg_w, ffn_dim, dim),
+            .w_up = mk(&wu_w, ffn_dim, dim),
+            .w_down = mk(&wd_w, dim, ffn_dim),
+        } },
+    }};
+    const model: Model = .{
+        .file = undefined,
+        .cfg = .{
+            .arch = .lfm2,
+            .dim = dim,
+            .n_layers = 1,
+            .n_heads = 2,
+            .n_kv_heads = 1,
+            .head_dim = hd,
+            .q_dim = dim,
+            .kv_dim = hd,
+            .ffn_dim = ffn_dim,
+            .vocab = vocab,
+            .eps = 1e-5,
+            .rope_base = 10000.0,
+            .rope_scale = 1.0,
+            .n_rot = hd,
+            .rope_neox = true,
+            .ctx_train = 32,
+            .key_length_swa = hd,
+            .conv_kernel = taps,
+        },
+        .embd = mk(&embd_w, vocab, dim),
+        .output = mk(&out_w, vocab, dim),
+        .out_norm = &ones16,
+        .layers = &layers,
+        .inv_freq = &inv_freq,
+        .n_attn_layers = 0,
+        .n_conv_layers = 1,
+    };
+
+    var st_batch = try State.init(gpa, &model, pool, 32, 16, .f16);
+    defer st_batch.deinit();
+    var st_seq = try State.init(gpa, &model, pool, 32, 16, .f16);
+    defer st_seq.deinit();
+
+    const toks = [_]u32{ 2, 4, 6, 8 };
+    const b_raw = try st_batch.forwardN(&toks, toks.len);
+    const batch_logits = try gpa.dupe(f32, b_raw);
+    defer gpa.free(batch_logits);
+
+    for (toks, 0..) |tok, idx| {
+        const s_logits = try st_seq.forward(&.{tok});
+        for (s_logits, batch_logits[idx * vocab ..][0..vocab]) |a, b| {
+            try std.testing.expectApproxEqAbs(a, b, 1e-4);
+        }
+    }
+
+    // Rewind back to kept=2 tokens (pos=2) and re-run [6, 8]; must match steps 2..3
+    const snap2 = try gpa.dupe(f32, st_batch.convCheckpointState(2));
+    defer gpa.free(snap2);
+    st_batch.rewind(2, 4);
+    try std.testing.expectEqual(@as(usize, 2), st_batch.pos);
+    const replay_logits = try st_batch.forwardN(&.{ 6, 8 }, 2);
+    for (replay_logits, batch_logits[2 * vocab ..][0 .. 2 * vocab]) |a, b| {
+        try std.testing.expectApproxEqAbs(a, b, 1e-4);
+    }
+
+    // Truncate back to pos=2 via saved checkpoint and re-run token 6
+    st_batch.truncate(2, snap2);
+    try std.testing.expectEqual(@as(usize, 2), st_batch.pos);
+    const tok6_logits = try st_batch.forward(&.{6});
+    for (tok6_logits, batch_logits[2 * vocab ..][0..vocab]) |a, b| {
+        try std.testing.expectApproxEqAbs(a, b, 1e-4);
+    }
+}

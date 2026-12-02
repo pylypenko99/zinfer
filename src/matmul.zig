@@ -684,3 +684,222 @@ pub fn parTokensWork(pool: *Pool, nt: usize, elem_count: usize, ctx: anytype, co
         for (0..nt) |t| body(ctx, t);
     }
 }
+
+test "matmul.rmsnorm, fusedRmsnormQ8B/Q8K, and addScaled match scalar references" {
+    // 1. rmsnorm weighted and weightless, including non-multiple-of-8 length (13)
+    var x13 = [_]f32{ 1.0, -2.0, 0.5, 3.0, -1.5, 0.25, 4.0, -0.5, 2.0, -3.0, 1.25, -0.75, 2.5 };
+    const w13 = [_]f32{ 0.5, 1.0, 1.5, 0.25, 2.0, -0.5, 1.0, 0.75, 1.25, -1.0, 0.5, 2.0, 1.5 };
+    const eps: f32 = 1e-5;
+    var out13: [13]f32 = undefined;
+    rmsnorm(&out13, &x13, &w13, eps);
+
+    var ss: f64 = 0;
+    for (x13) |v| ss += @as(f64, v) * @as(f64, v);
+    const scale_ref: f64 = 1.0 / @sqrt(ss / 13.0 + eps);
+    for (0..13) |i| {
+        const expected: f32 = @floatCast(@as(f64, x13[i]) * scale_ref * @as(f64, w13[i]));
+        try std.testing.expectApproxEqAbs(expected, out13[i], 1e-5);
+    }
+
+    var out_nw: [13]f32 = undefined;
+    rmsnorm(&out_nw, &x13, null, eps);
+    for (0..13) |i| {
+        const expected: f32 = @floatCast(@as(f64, x13[i]) * scale_ref);
+        try std.testing.expectApproxEqAbs(expected, out_nw[i], 1e-5);
+    }
+
+    // addScaled tail check
+    addScaled(&out_nw, &w13, 0.25);
+    for (0..13) |i| {
+        const expected: f32 = @floatCast(@as(f64, x13[i]) * scale_ref + 0.25 * @as(f64, w13[i]));
+        try std.testing.expectApproxEqAbs(expected, out_nw[i], 1e-5);
+    }
+
+    // 2. fusedRmsnormQ8B matches rmsnorm + quantizeQ8B
+    var x64: [64]f32 = undefined;
+    var w64: [64]f32 = undefined;
+    for (0..64) |i| {
+        const fi: f32 = @floatFromInt(i);
+        x64[i] = @sin(fi * 0.23) * 2.0;
+        w64[i] = 0.7 + @cos(fi * 0.17) * 0.3;
+    }
+    var ref_f64: [64]f32 = undefined;
+    var ref_q8b: [2]quant.Q8B = undefined;
+    rmsnorm(&ref_f64, &x64, &w64, eps);
+    quant.quantizeQ8B(&ref_f64, &ref_q8b);
+
+    var got_f64: [64]f32 = undefined;
+    var got_q8b: [2]quant.Q8B = undefined;
+    fusedRmsnormQ8B(&got_f64, &got_q8b, &x64, &w64, eps);
+    for (0..64) |i| try std.testing.expectApproxEqAbs(ref_f64[i], got_f64[i], 1e-5);
+    for (0..2) |bi| {
+        try std.testing.expectApproxEqAbs(ref_q8b[bi].d, got_q8b[bi].d, 1e-6);
+        try std.testing.expectApproxEqAbs(ref_q8b[bi].s, got_q8b[bi].s, 1e-4);
+        try std.testing.expectEqualSlices(i8, &ref_q8b[bi].qs, &got_q8b[bi].qs);
+    }
+
+    // Zero input produces zeroed Q8B block with no NaNs
+    const zeros64: [64]f32 = @splat(0.0);
+    fusedRmsnormQ8B(&got_f64, &got_q8b, &zeros64, &w64, eps);
+    try std.testing.expectEqual(@as(f32, 0.0), got_q8b[0].d);
+    try std.testing.expectEqual(@as(f32, 0.0), got_q8b[0].s);
+
+    // 3. fusedRmsnormQ8K matches rmsnorm + quantizeQ8K
+    var x256: [256]f32 = undefined;
+    var w256: [256]f32 = undefined;
+    for (0..256) |i| {
+        const fi: f32 = @floatFromInt(i);
+        x256[i] = @cos(fi * 0.11) * 3.0;
+        w256[i] = 0.8 + @sin(fi * 0.09) * 0.4;
+    }
+    var ref_f256: [256]f32 = undefined;
+    var ref_q8k: [1]quant.Q8K = undefined;
+    rmsnorm(&ref_f256, &x256, &w256, eps);
+    quant.quantizeQ8K(&ref_f256, &ref_q8k);
+
+    var got_f256: [256]f32 = undefined;
+    var got_q8k: [1]quant.Q8K = undefined;
+    fusedRmsnormQ8K(&got_f256, &got_q8k, &x256, &w256, eps);
+    for (0..256) |i| try std.testing.expectApproxEqAbs(ref_f256[i], got_f256[i], 1e-5);
+    try std.testing.expectApproxEqAbs(ref_q8k[0].d, got_q8k[0].d, 1e-6);
+    try std.testing.expectEqualSlices(i8, &ref_q8k[0].qs, &got_q8k[0].qs);
+    try std.testing.expectEqualSlices(i16, &ref_q8k[0].bsums, &got_q8k[0].bsums);
+    try std.testing.expectEqualSlices(i16, &ref_q8k[0].bsums32, &got_q8k[0].bsums32);
+}
+
+test "Act.initKind, parTokensWork, and matmul f32/q8_0 row & x8 layouts" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try Pool.create(gpa, io, 2, false);
+    defer pool.destroy(gpa);
+
+    // 1. Selective Act allocation
+    {
+        var a_f32 = try Act.initKind(gpa, 256, 2, false, false);
+        defer a_f32.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), a_f32.q8k.len);
+        try std.testing.expectEqual(@as(usize, 0), a_f32.q8b.len);
+
+        var a_k = try Act.initKind(gpa, 256, 2, true, false);
+        defer a_k.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), a_k.q8k.len);
+        try std.testing.expectEqual(@as(usize, 0), a_k.q8b.len);
+
+        var a_b = try Act.initKind(gpa, 256, 2, false, true);
+        defer a_b.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), a_b.q8k.len);
+        try std.testing.expectEqual(@as(usize, 16), a_b.q8b.len);
+    }
+
+    // 2. parTokensWork covers serial fallback and parallel pool dispatch
+    {
+        var hits: [8]std.atomic.Value(u32) = undefined;
+        for (&hits) |*h| h.* = .init(0);
+        const Ctx = struct {
+            hits: *[8]std.atomic.Value(u32),
+            fn work(c: @This(), t: usize) void {
+                _ = c.hits[t].fetchAdd(1, .monotonic);
+            }
+        };
+        parTokensWork(pool, 3, 4096, Ctx{ .hits = &hits }, Ctx.work);
+        for (0..3) |t| try std.testing.expectEqual(@as(u32, 1), hits[t].load(.monotonic));
+        for (&hits) |*h| h.store(0, .monotonic);
+        parTokensWork(pool, 8, 4096, Ctx{ .hits = &hits }, Ctx.work);
+        for (0..8) |t| try std.testing.expectEqual(@as(u32, 1), hits[t].load(.monotonic));
+    }
+
+    // 3. matmul .f32 and .q8_0 (rows and x8 repacked) for ntok=1 and ntok=5, accumulate=false/true
+    const rows: usize = 16;
+    const cols: usize = 64;
+    var act = try Act.init(gpa, cols, 5);
+    defer act.deinit(gpa);
+
+    var w_f32: [rows * cols]f32 = undefined;
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            w_f32[r * cols + c] = @sin(@as(f32, @floatFromInt(r * 13 + c * 5)) * 0.1) * 0.5;
+        }
+    }
+    const wt_f32: Tensor = .{
+        .typ = .f32,
+        .data = @ptrCast(&w_f32),
+        .rows = rows,
+        .cols = cols,
+        .row_bytes = cols * @sizeOf(f32),
+        .x8 = false,
+    };
+
+    const nb = cols / 32;
+    const row_q_bytes = nb * @sizeOf(quant.BlockQ8_0);
+    const w_q8_raw = try gpa.alloc(u8, rows * row_q_bytes);
+    defer gpa.free(w_q8_raw);
+    for (0..rows) |r| {
+        for (0..nb) |bi| {
+            var mx: f32 = 0;
+            for (0..32) |k| mx = @max(mx, @abs(w_f32[r * cols + bi * 32 + k]));
+            const d: f32 = mx / 127.0;
+            const inv: f32 = if (d > 0) 1.0 / d else 0.0;
+            const blk: *quant.BlockQ8_0 = @ptrCast(@alignCast(w_q8_raw.ptr + r * row_q_bytes + bi * @sizeOf(quant.BlockQ8_0)));
+            blk.d = @floatCast(d);
+            for (0..32) |k| blk.qs[k] = @intFromFloat(@round(w_f32[r * cols + bi * 32 + k] * inv));
+        }
+    }
+    const wt_q8_rows: Tensor = .{
+        .typ = .q8_0,
+        .data = w_q8_raw.ptr,
+        .rows = rows,
+        .cols = cols,
+        .row_bytes = row_q_bytes,
+        .x8 = false,
+    };
+
+    const gbytes = repack.groupBytes(.q8_0, cols);
+    const w_q8_x8 = try gpa.alignedAlloc(u8, .@"64", (rows / 8) * gbytes);
+    defer gpa.free(w_q8_x8);
+    var rptrs: [8][*]const u8 = undefined;
+    for (0..rows / 8) |g| {
+        for (0..8) |r| rptrs[r] = wt_q8_rows.row(g * 8 + r);
+        repack.repackGroup(.q8_0, rptrs, nb, w_q8_x8.ptr + g * gbytes);
+    }
+    const wt_q8_x8: Tensor = .{
+        .typ = .q8_0,
+        .data = w_q8_x8.ptr,
+        .rows = rows,
+        .cols = cols,
+        .row_bytes = gbytes,
+        .x8 = true,
+    };
+
+    for ([_]usize{ 1, 5 }) |nt| {
+        act.reset(nt);
+        for (0..nt) |t| {
+            for (0..cols) |c| {
+                act.f[t * cols + c] = @cos(@as(f32, @floatFromInt(t * 17 + c * 3)) * 0.08);
+            }
+        }
+        var out_f32: [5 * rows]f32 = undefined;
+        var out_qrows: [5 * rows]f32 = undefined;
+        var out_qx8: [5 * rows]f32 = undefined;
+        @memset(out_f32[0 .. nt * rows], 1.5);
+        @memset(out_qrows[0 .. nt * rows], 1.5);
+        @memset(out_qx8[0 .. nt * rows], 1.5);
+
+        // accumulate=true over bias 1.5
+        matmul(pool, &.{.{ .w = &wt_f32, .out = &out_f32, .stride = rows, .accumulate = true }}, &act);
+        matmul(pool, &.{.{ .w = &wt_q8_rows, .out = &out_qrows, .stride = rows, .accumulate = true }}, &act);
+        matmul(pool, &.{.{ .w = &wt_q8_x8, .out = &out_qx8, .stride = rows, .accumulate = true }}, &act);
+
+        for (0..nt) |t| {
+            for (0..rows) |r| {
+                var ref: f64 = 1.5;
+                for (0..cols) |c| {
+                    ref += @as(f64, w_f32[r * cols + c]) * @as(f64, act.f[t * cols + c]);
+                }
+                const idx = t * rows + r;
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_f32[idx], 1e-4);
+                try std.testing.expectApproxEqAbs(out_qrows[idx], out_qx8[idx], 1e-4);
+                try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref)), out_qx8[idx], 0.15);
+            }
+        }
+    }
+}

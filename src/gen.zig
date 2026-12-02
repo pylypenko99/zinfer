@@ -1507,3 +1507,227 @@ test "saveCache and loadCache roundtrip for q4_0 and q2_k formats" {
         try std.testing.expectEqualSlices(u8, vc1, vc2);
     }
 }
+
+test "Gen.maskAndSample guards non-finite logits and Gen.take blocks invalid grammar tokens before emit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var vocab_arr = [_][]const u8{ "{", "a", "<|eos|>" };
+    var piece_off = [_]u32{ 0, 1, 2, 9 };
+    var piece_buf: [9]u8 = undefined;
+    @memcpy(piece_buf[0..1], "{");
+    @memcpy(piece_buf[1..2], "a");
+    @memcpy(piece_buf[2..9], "<|eos|>");
+    var eog_arr = [_]u32{2};
+    const tok: Tokenizer = .{
+        .kind = .bpe,
+        .vocab = &vocab_arr,
+        .types = &.{},
+        .piece_off = &piece_off,
+        .piece_buf = &piece_buf,
+        .specials = &.{},
+        .eos = 2,
+        .eog = &eog_arr,
+    };
+
+    var smp = try sampler_mod.Sampler.init(gpa, vocab_arr.len, .{ .temp = 0 });
+    defer smp.deinit(gpa);
+
+    var g: Gen = .{
+        .gpa = gpa,
+        .io = io,
+        .st = undefined,
+        .tok = &tok,
+        .smp = &smp,
+        .json_validator = grammar_mod.JsonValidator.initObjectOnly(),
+    };
+    defer g.deinit();
+
+    // All -inf / NaN logits -> maskAndSample returns null instead of token 0
+    var bad_logits = [_]f32{ -std.math.inf(f32), std.math.nan(f32), -std.math.inf(f32) };
+    try std.testing.expect(g.maskAndSample(&bad_logits) == null);
+
+    // Gen.take rejects invalid token 1 ("a") before JSON starts without emitting bytes
+    var out_bytes: std.ArrayList(u8) = .empty;
+    defer out_bytes.deinit(gpa);
+    const TestSink = struct {
+        buf: *std.ArrayList(u8),
+        alloc: std.mem.Allocator,
+        pub fn emit(s: @This(), b: []const u8) !void {
+            try s.buf.appendSlice(s.alloc, b);
+        }
+    };
+    var history: std.ArrayList(u32) = .empty;
+    defer history.deinit(gpa);
+    var n_run: usize = 0;
+    var stopper: StopMatcher = .init(gpa, &.{});
+    defer stopper.deinit();
+
+    const outcome = try g.take(TestSink{ .buf = &out_bytes, .alloc = gpa }, &history, 1, &n_run, &stopper);
+    try std.testing.expectEqual(Gen.TakeOutcome.stop_grammar, outcome);
+    try std.testing.expectEqual(@as(usize, 0), out_bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), n_run);
+    try std.testing.expectEqual(@as(usize, 0), history.items.len);
+    try std.testing.expect(!g.json_validator.?.isFinished());
+}
+
+test "Gen speculative budget cap respects max_new and records was_interrupted" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const pool = try @import("pool.zig").Pool.create(gpa, io, 1, false);
+    defer pool.destroy(gpa);
+
+    const vocab: usize = 16;
+    const dim: usize = 16;
+    const hd: usize = 8;
+    const ffn_dim: usize = 16;
+
+    var embd_w: [vocab * dim]f32 = undefined;
+    var out_w: [vocab * dim]f32 = undefined;
+    var wq_w: [dim * dim]f32 = undefined;
+    var wk_w: [hd * dim]f32 = undefined;
+    var wv_w: [hd * dim]f32 = undefined;
+    var wo_w: [dim * dim]f32 = undefined;
+    var wg_w: [ffn_dim * dim]f32 = undefined;
+    var wu_w: [ffn_dim * dim]f32 = undefined;
+    var wd_w: [dim * ffn_dim]f32 = undefined;
+    for (&embd_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.13) * 0.4;
+    for (&out_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.17) * 0.4;
+    for (&wq_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.19) * 0.2;
+    for (&wk_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.23) * 0.2;
+    for (&wv_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.29) * 0.2;
+    for (&wo_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.31) * 0.2;
+    for (&wg_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.07) * 0.2;
+    for (&wu_w, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i)) * 0.11) * 0.2;
+    for (&wd_w, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i)) * 0.15) * 0.2;
+
+    var ones16: [dim]f32 = @splat(1.0);
+    var inv_freq: [4]f32 = undefined;
+    model_mod.rope.ropeFreqs(10000.0, 1.0, null, &inv_freq);
+
+    const mk = struct {
+        fn t(buf: []const f32, r: usize, c: usize) model_mod.Tensor {
+            return .{ .typ = .f32, .data = @ptrCast(buf.ptr), .rows = r, .cols = c, .row_bytes = c * @sizeOf(f32), .x8 = false };
+        }
+    }.t;
+
+    var layers = [_]model_mod.Layer{.{
+        .attn_norm = &ones16,
+        .ffn_norm = &ones16,
+        .mixer = .{ .attention = .{
+            .wq = mk(&wq_w, dim, dim),
+            .wk = mk(&wk_w, hd, dim),
+            .wv = mk(&wv_w, hd, dim),
+            .wo = mk(&wo_w, dim, dim),
+            .n_kv_heads = 1,
+            .kv_slot = 0,
+            .head_dim = hd,
+            .q_dim = dim,
+            .kv_dim = hd,
+            .attn_scale = 1.0 / @sqrt(@as(f32, hd)),
+            .n_rot = hd,
+        } },
+        .ffn = .{ .dense = .{
+            .w_gate = mk(&wg_w, ffn_dim, dim),
+            .w_up = mk(&wu_w, ffn_dim, dim),
+            .w_down = mk(&wd_w, dim, ffn_dim),
+        } },
+    }};
+    const model: model_mod.Model = .{
+        .file = undefined,
+        .cfg = .{
+            .arch = .llama,
+            .dim = dim,
+            .n_layers = 1,
+            .n_heads = 2,
+            .n_kv_heads = 1,
+            .head_dim = hd,
+            .q_dim = dim,
+            .kv_dim = hd,
+            .ffn_dim = ffn_dim,
+            .vocab = vocab,
+            .eps = 1e-5,
+            .rope_base = 10000.0,
+            .rope_scale = 1.0,
+            .n_rot = hd,
+            .rope_neox = true,
+            .ctx_train = 64,
+            .key_length_swa = hd,
+        },
+        .embd = mk(&embd_w, vocab, dim),
+        .output = mk(&out_w, vocab, dim),
+        .out_norm = &ones16,
+        .layers = &layers,
+        .inv_freq = &inv_freq,
+        .n_attn_layers = 1,
+        .n_conv_layers = 0,
+    };
+
+    var st = try model_mod.State.init(gpa, &model, pool, 64, 16, .f16);
+    defer st.deinit();
+
+    var vocab_arr: [vocab][]const u8 = undefined;
+    var letters: [vocab][1]u8 = undefined;
+    var piece_off: [vocab + 1]u32 = undefined;
+    var piece_buf: [vocab]u8 = undefined;
+    for (0..vocab) |i| {
+        letters[i] = .{@as(u8, @intCast('a' + i))};
+        vocab_arr[i] = &letters[i];
+        piece_buf[i] = @intCast('a' + i);
+        piece_off[i] = @intCast(i);
+    }
+    piece_off[vocab] = vocab;
+    const tok: Tokenizer = .{
+        .kind = .bpe,
+        .vocab = &vocab_arr,
+        .types = &.{},
+        .piece_off = &piece_off,
+        .piece_buf = &piece_buf,
+        .specials = &.{},
+        .eog = &.{},
+    };
+    var smp = try sampler_mod.Sampler.init(gpa, vocab, .{ .temp = 0 });
+    defer smp.deinit(gpa);
+
+    const Sink = struct {
+        buf: *std.ArrayList(u8),
+        alloc: std.mem.Allocator,
+        pub fn emit(s: @This(), b: []const u8) !void {
+            try s.buf.appendSlice(s.alloc, b);
+        }
+    };
+
+    const prompt = [_]u32{ 1, 2, 3, 1, 2, 3 };
+    for ([_]usize{ 1, 2, 3, 5 }) |max_n| {
+        var out_base: std.ArrayList(u8) = .empty;
+        defer out_base.deinit(gpa);
+        var out_spec: std.ArrayList(u8) = .empty;
+        defer out_spec.deinit(gpa);
+
+        var g_base: Gen = .{ .gpa = gpa, .io = io, .st = &st, .tok = &tok, .smp = &smp, .draft_k = 0 };
+        defer g_base.deinit();
+        st.reset();
+        _ = try g_base.run(&prompt, max_n, Sink{ .buf = &out_base, .alloc = gpa });
+
+        var g_spec: Gen = .{ .gpa = gpa, .io = io, .st = &st, .tok = &tok, .smp = &smp, .draft_k = 4, .draft_adaptive = false };
+        defer g_spec.deinit();
+        st.reset();
+        _ = try g_spec.run(&prompt, max_n, Sink{ .buf = &out_spec, .alloc = gpa });
+
+        try std.testing.expect(g_spec.stats.n_gen <= max_n);
+        try std.testing.expectEqual(g_base.stats.n_gen, g_spec.stats.n_gen);
+        try std.testing.expectEqualStrings(out_base.items, out_spec.items);
+        try std.testing.expect(!g_spec.was_interrupted);
+    }
+
+    // Raising interrupted pre-decode sets was_interrupted cleanly
+    var g_int: Gen = .{ .gpa = gpa, .io = io, .st = &st, .tok = &tok, .smp = &smp };
+    defer g_int.deinit();
+    st.reset();
+    var out_int: std.ArrayList(u8) = .empty;
+    defer out_int.deinit(gpa);
+    defer interrupted.store(false, .monotonic);
+    interrupted.store(true, .monotonic);
+    try std.testing.expectError(error.Interrupted, g_int.run(&.{ 1, 2 }, 4, Sink{ .buf = &out_int, .alloc = gpa }));
+    try std.testing.expect(g_int.was_interrupted);
+}
