@@ -5,7 +5,7 @@ const std = @import("std");
 
 pub const V8f = @Vector(8, f32);
 
-pub const silu_dead_threshold: f32 = -6.0;
+pub const silu_dead_threshold: f32 = -11.5;
 pub const gelu_dead_threshold: f32 = -4.0;
 
 /// Cephes-style expf on 8 SIMD lanes (relative error ~1e-7).
@@ -24,12 +24,13 @@ pub inline fn expV(x_in: V8f) V8f {
     y = @mulAdd(V8f, y, x2, x + @as(V8f, @splat(1.0)));
     const n: @Vector(8, i32) = @intFromFloat(fx);
     const p2: V8f = @bitCast((n + @as(@Vector(8, i32), @splat(127))) << @splat(23));
-    return y * p2;
+    return @select(f32, x_in < @as(V8f, @splat(-88.0)), @as(V8f, @splat(0.0)), y * p2);
 }
 
 /// Computes SiLU(gate) * up = gate / (1 + exp(-gate)) * up in 8 SIMD lanes.
 pub inline fn siluMulV(gv: V8f, uv: V8f) V8f {
-    return gv / (@as(V8f, @splat(1)) + expV(-gv)) * uv;
+    const res = gv / (@as(V8f, @splat(1)) + expV(-gv)) * uv;
+    return @select(f32, gv < @as(V8f, @splat(-88.0)), @as(V8f, @splat(0.0)), res);
 }
 
 /// GELU-gated FFN (Gemma): gelu(g) * u using tanh approximation.
@@ -83,8 +84,10 @@ pub fn routeTopK(
     out_indices: []usize,
     out_weights: []f32,
 ) void {
+    std.debug.assert(k_exp > 0 and logits.len >= k_exp and out_indices.len >= k_exp and out_weights.len >= k_exp);
     var found: usize = 0;
-    for (logits, 0..) |v, e| {
+    for (logits, 0..) |raw_v, e| {
+        const v = if (std.math.isNan(raw_v)) -std.math.inf(f32) else raw_v;
         if (found < k_exp) {
             var j = found;
             found += 1;
@@ -107,6 +110,11 @@ pub fn routeTopK(
 
     var max_l: f32 = out_weights[0];
     for (out_weights[1..k_exp]) |v| max_l = @max(max_l, v);
+    if (!std.math.isFinite(max_l)) {
+        const u = weights_scale / @as(f32, @floatFromInt(k_exp));
+        for (0..k_exp) |j| out_weights[j] = u;
+        return;
+    }
     var sum_exp: f32 = 0;
     for (0..k_exp) |j| {
         const ev = @exp(out_weights[j] - max_l);
@@ -179,4 +187,27 @@ test "MoE top-K routing and expert execution matches mathematical reference" {
     try std.testing.expect(w0 + w1 >= 0.9999 and w0 + w1 <= 1.0001);
     try std.testing.expect(w0 >= w1);
     try std.testing.expect(top_idx[0] != top_idx[1]);
+}
+
+test "siluMulV clamps extreme negative inputs and routeTopK handles NaN/-inf" {
+    const g_neg: V8f = .{ -1e38, -std.math.inf(f32), -100.0, -90.0, 0.0, 1.0, 2.0, 3.0 };
+    const u_val: V8f = @splat(2.0);
+    const r = siluMulV(g_neg, u_val);
+    try std.testing.expectEqual(@as(f32, 0.0), r[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), r[1]);
+    try std.testing.expectEqual(@as(f32, 0.0), r[2]);
+    try std.testing.expectEqual(@as(f32, 0.0), r[3]);
+
+    var top_idx: [2]usize = undefined;
+    var top_val: [2]f32 = undefined;
+    const nan_logits = [_]f32{ std.math.nan(f32), 2.0, 1.0, 3.0 };
+    routeTopK(&nan_logits, 2, 1.0, &top_idx, &top_val);
+    try std.testing.expectEqual(@as(usize, 3), top_idx[0]);
+    try std.testing.expectEqual(@as(usize, 1), top_idx[1]);
+    try std.testing.expect(std.math.isFinite(top_val[0]) and std.math.isFinite(top_val[1]));
+
+    const inf_logits = [_]f32{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+    routeTopK(&inf_logits, 2, 1.0, &top_idx, &top_val);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), top_val[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), top_val[1], 1e-6);
 }

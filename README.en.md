@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#architecture)
 [![Speedup](https://img.shields.io/badge/vs%20llama.cpp-+20%E2%80%9350%25-success)](#performance--benchmarks)
-[![Tests](https://img.shields.io/badge/Tests-32%2F32%20passing-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-47%2F47%20passing-brightgreen)](#testing)
 
 [**English**](README.en.md) · [**Українська**](README.md) · [**Scientific Roadmap**](ROADMAP.md)
 
@@ -92,13 +92,13 @@ git clone https://github.com/pylypenko99/zinfer.git
 cd zinfer
 
 # Build optimized binary (auto-detects AVX2 / AVX-512 / FMA)
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 
 # Cross-compile for Windows (standalone .exe, zero dependencies)
-zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Run test suite (32 unit tests)
-zig test -OReleaseFast -mcpu=native src/tests.zig
+# Run test suite (47 unit tests)
+zig test -Osafe -mcpu=native src/tests.zig
 ```
 
 The resulting binary will be placed at `zig-out/bin/zinfer`.
@@ -214,7 +214,7 @@ src/
 ├── gen.zig         # Autoregressive generation loop, Tree Speculation controller
 ├── sampler.zig     # SIMD argmax, temperature, top-k/top-p, min-p sampler
 ├── tokenizer.zig   # Byte-BPE / SentencePiece with min-heap priority queue & Unicode
-└── tests.zig       # Unified test runner (27 tests)
+└── tests.zig       # Unified test runner (47 tests)
 ```
 
 ---
@@ -223,11 +223,11 @@ src/
 
 Deterministic token-for-token verification is performed across architectures:
 * Greedy decoding (`--temp 0`) strictly matches `llama.cpp` on Llama-3.2, Gemma 4, Qwen3, and LFM3.
-* All 27 unit tests pass with zero warnings:
+* All 47 unit tests pass with zero warnings:
 
 ```sh
-$ zig test -OReleaseFast -mcpu=native src/tests.zig
-All 27 tests passed.
+$ zig test -Osafe -mcpu=native src/tests.zig
+All 47 tests passed.
 ```
 
 ---

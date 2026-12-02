@@ -122,22 +122,25 @@ pub const Pool = struct {
     nth: usize,
     job: Job = undefined,
     gen: Atomic(u32) = .init(0),
-    done: Atomic(u32) = .init(0),
-    sleepers: Atomic(u32) = .init(0),
+    done: Atomic(u32) align(std.atomic.cache_line) = .init(0),
+    sleepers: Atomic(u32) align(std.atomic.cache_line) = .init(0),
     quit: bool = false,
     cpu_map: []usize,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, nth: usize, pin: bool) !*Pool {
+        if (nth == 0) return error.InvalidThreadCount;
         const self = try gpa.create(Pool);
         errdefer gpa.destroy(self);
+        const threads = try gpa.alloc(std.Thread, nth - 1);
+        errdefer gpa.free(threads);
+        const cpu_map = try gpa.alloc(usize, nth);
+        errdefer gpa.free(cpu_map);
         self.* = .{
             .io = io,
-            .threads = try gpa.alloc(std.Thread, nth - 1),
+            .threads = threads,
             .nth = nth,
-            .cpu_map = try gpa.alloc(usize, nth),
+            .cpu_map = cpu_map,
         };
-        errdefer gpa.free(self.threads);
-        errdefer gpa.free(self.cpu_map);
 
         const topo = discoverTopology(io);
         for (0..nth) |i| {
@@ -212,7 +215,7 @@ pub const Pool = struct {
 
 /// Dynamic work distribution: threads claim `chunk`-sized ranges from a shared counter.
 pub const Chunks = struct {
-    next: Atomic(usize) = .init(0),
+    next: Atomic(usize) align(std.atomic.cache_line) = .init(0),
     total: usize,
     chunk: usize,
 
@@ -277,4 +280,8 @@ test "Pool execution and pinning" {
 
     try std.testing.expectEqual(@as(usize, 10), res[0]);
     try std.testing.expectEqual(@as(usize, 11), res[1]);
+}
+
+test "Pool.create rejects zero threads" {
+    try std.testing.expectError(error.InvalidThreadCount, Pool.create(std.testing.allocator, std.testing.io, 0, false));
 }

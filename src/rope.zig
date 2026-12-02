@@ -6,11 +6,15 @@ const std = @import("std");
 /// Computes inverse frequencies for RoPE: \theta_i = base^(-2i/d) * scale.
 /// If optional frequency factors (e.g. from rope_freqs.weight) are provided, divides by them.
 pub fn ropeFreqs(base: f32, scale: f32, factors: ?[]const f32, out: []f32) void {
+    std.debug.assert(base > 0);
+    if (factors) |fr| std.debug.assert(fr.len >= out.len);
     const n_rot = out.len * 2;
     for (out, 0..) |*v, i| {
         const e = -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n_rot));
         var w = std.math.pow(f64, base, e) * scale;
-        if (factors) |fr| w /= fr[i];
+        if (factors) |fr| if (fr[i] != 0) {
+            w /= fr[i];
+        };
         v.* = @floatCast(w);
     }
 }
@@ -33,13 +37,14 @@ pub fn ntkAwareBase(rope_base: f32, ctx: usize, ctx_train: usize, head_dim: usiz
 /// Table layout per token: [half cos values, half sin values] where half = n_rot / 2.
 pub fn precomputeRopeTable(table: []f32, freqs: []const f32, pos0: usize, ntok: usize, n_rot: usize) void {
     const half = n_rot / 2;
+    std.debug.assert(n_rot % 2 == 0 and freqs.len <= half and table.len >= ntok * n_rot);
     for (0..ntok) |t| {
-        const p: f32 = @floatFromInt(pos0 + t);
+        const p: f64 = @floatFromInt(pos0 + t);
         const cs = table[t * n_rot ..];
         for (freqs, 0..) |f, i| {
-            const a = p * f;
-            cs[i] = @cos(a);
-            cs[half + i] = @sin(a);
+            const a = p * @as(f64, f);
+            cs[i] = @floatCast(@cos(a));
+            cs[half + i] = @floatCast(@sin(a));
         }
     }
 }
@@ -49,6 +54,7 @@ pub fn precomputeRopeTable(table: []f32, freqs: []const f32, pos0: usize, ntok: 
 /// standard interleaved style (pairs: 2*i and 2*i+1).
 pub fn applyRope(v: []f32, cs: []const f32, hd: usize, n_rot: usize, rope_neox: bool) void {
     const half = n_rot / 2;
+    std.debug.assert(hd > 0 and v.len % hd == 0 and half * 2 <= hd and cs.len >= half * 2);
     var h: usize = 0;
     while (h < v.len) : (h += hd) {
         const x = v[h..][0..hd];

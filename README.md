@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#архітектура)
 [![Speedup](https://img.shields.io/badge/vs%20llama.cpp-+20%E2%80%9350%25-success)](#швидкість-і-бенчмарки)
-[![Tests](https://img.shields.io/badge/Tests-32%2F32%20passing-brightgreen)](#тестування)
+[![Tests](https://img.shields.io/badge/Tests-47%2F47%20passing-brightgreen)](#тестування)
 
 [**Українська**](README.md) · [**English**](README.en.md) · [**Науковий роудмап**](ROADMAP.md)
 
@@ -92,13 +92,13 @@ git clone https://github.com/pylypenko99/zinfer.git
 cd zinfer
 
 # Збірка максимальної швидкодії (автовизначення AVX2 / AVX-512 / FMA)
-zig build -Doptimize=ReleaseFast
+zig build -Doptimize=fast
 
 # Крос-компіляція під Windows (автономний .exe без зовнішніх бібліотек)
-zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Запуск набору 32 автоматичних юніт-тестів
-zig test -OReleaseFast -mcpu=native src/tests.zig
+# Запуск набору 47 автоматичних юніт-тестів
+zig test -Osafe -mcpu=native src/tests.zig
 ```
 
 Бінарний файл буде створено в `zig-out/bin/zinfer`.
@@ -214,7 +214,7 @@ src/
 ├── gen.zig         # Генератор токенів, адаптивний Tree Speculation контролер
 ├── sampler.zig     # SIMD argmax, температурний семплер, top-k/top-p, min-p
 ├── tokenizer.zig   # Byte-BPE / SentencePiece з min-heap чергою та Unicode
-└── tests.zig       # Комплексний набір юніт-тестів (27 тестів)
+└── tests.zig       # Комплексний набір юніт-тестів (47 тестів)
 ```
 
 ---
@@ -223,11 +223,11 @@ src/
 
 Коректність обчислень регулярно звіряється токен-у-токен:
 * Жадібний вивід (`--temp 0`) збігається з `llama.cpp` на моделях Llama-3.2, Gemma 4, Qwen3 та LFM3.
-* Всі 27 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, злиття BPE та квантизацію:
+* Всі 47 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, злиття BPE та квантизацію:
 
 ```sh
-$ zig test -OReleaseFast -mcpu=native src/tests.zig
-All 27 tests passed.
+$ zig test -Osafe -mcpu=native src/tests.zig
+All 47 tests passed.
 ```
 
 ---

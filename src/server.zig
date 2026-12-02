@@ -22,6 +22,40 @@ pub const ServerConfig = struct {
     no_think: bool = false,
 };
 
+const max_header_bytes: usize = 64 * 1024;
+const max_body_bytes: usize = 16 * 1024 * 1024;
+
+fn parseHttpHeaders(headers: []const u8) error{ BadRequest, PayloadTooLarge, NotImplemented }!usize {
+    var line_it = std.mem.splitScalar(u8, headers, '\n');
+    _ = line_it.next(); // request line
+    var seen_cl: ?usize = null;
+    while (line_it.next()) |raw_line| {
+        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+            raw_line[0 .. raw_line.len - 1]
+        else
+            raw_line;
+        if (line.len == 0) continue;
+        if (line.len >= 18 and std.ascii.eqlIgnoreCase(line[0..18], "transfer-encoding:")) {
+            return error.NotImplemented;
+        }
+        if (line.len >= 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
+            const val_str = std.mem.trim(u8, line[15..], " \t");
+            if (val_str.len == 0) return error.BadRequest;
+            const val = std.fmt.parseInt(usize, val_str, 10) catch |e| switch (e) {
+                error.Overflow => return error.PayloadTooLarge,
+                else => return error.BadRequest,
+            };
+            if (val > max_body_bytes) return error.PayloadTooLarge;
+            if (seen_cl) |prev| {
+                if (prev != val) return error.BadRequest;
+            } else {
+                seen_cl = val;
+            }
+        }
+    }
+    return seen_cl orelse 0;
+}
+
 pub fn run(
     gpa: std.mem.Allocator,
     io: Io,
@@ -67,6 +101,9 @@ fn handleConnection(
     var req_list: std.ArrayList(u8) = .empty;
     defer req_list.deinit(gpa);
 
+    var out_buf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out_buf);
+
     var temp_buf: [4096]u8 = undefined;
     var bufs = [_][]u8{&temp_buf};
     var content_len: ?usize = null;
@@ -78,48 +115,74 @@ fn handleConnection(
         try req_list.appendSlice(gpa, temp_buf[0..n]);
 
         if (body_start == null) {
-            if (std.mem.indexOf(u8, req_list.items, "\r\n\r\n")) |idx| {
-                body_start = idx + 4;
-            } else if (std.mem.indexOf(u8, req_list.items, "\n\n")) |idx| {
-                body_start = idx + 2;
-            }
-            if (body_start) |bs| {
-                const headers = req_list.items[0..bs];
-                var line_it = std.mem.splitAny(u8, headers, "\r\n");
-                while (line_it.next()) |line| {
-                    if (line.len >= 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
-                        const val_str = std.mem.trim(u8, line[15..], " \t");
-                        content_len = std.fmt.parseInt(usize, val_str, 10) catch null;
-                        break;
-                    }
+            const crlf_idx = std.mem.indexOf(u8, req_list.items, "\r\n\r\n");
+            const lf_idx = std.mem.indexOf(u8, req_list.items, "\n\n");
+            if (crlf_idx != null or lf_idx != null) {
+                const use_crlf = crlf_idx != null and (lf_idx == null or crlf_idx.? < lf_idx.?);
+                const bs = if (use_crlf) crlf_idx.? + 4 else lf_idx.? + 2;
+                if (bs > max_header_bytes) {
+                    try sendHttpError(&writer.interface, 431, "request headers too large");
+                    return;
                 }
+                body_start = bs;
+                content_len = parseHttpHeaders(req_list.items[0..bs]) catch |e| switch (e) {
+                    error.BadRequest => {
+                        try sendHttpError(&writer.interface, 400, "invalid Content-Length");
+                        return;
+                    },
+                    error.PayloadTooLarge => {
+                        try sendHttpError(&writer.interface, 413, "request body too large");
+                        return;
+                    },
+                    error.NotImplemented => {
+                        try sendHttpError(&writer.interface, 501, "Transfer-Encoding not supported");
+                        return;
+                    },
+                };
+            } else if (req_list.items.len > max_header_bytes) {
+                try sendHttpError(&writer.interface, 431, "request headers too large");
+                return;
             }
         }
 
         if (body_start) |bs| {
             const cl = content_len orelse 0;
-            if (req_list.items.len >= bs + cl) break;
+            const body_received = req_list.items.len - bs;
+            if (body_received > max_body_bytes) {
+                try sendHttpError(&writer.interface, 413, "request body too large");
+                return;
+            }
+            if (body_received >= cl) break;
         }
     }
 
     if (req_list.items.len == 0) return;
+    const bs = body_start orelse {
+        try sendHttpError(&writer.interface, 400, "incomplete HTTP headers");
+        return;
+    };
+    const cl = content_len orelse 0;
+    if (req_list.items.len - bs < cl) {
+        try sendHttpError(&writer.interface, 400, "truncated request body");
+        return;
+    }
     const req = req_list.items;
 
-    var out_buf: [4096]u8 = undefined;
-    var writer = stream.writer(io, &out_buf);
-
-    // Extract HTTP method and path
-    const space1 = std.mem.indexOfScalar(u8, req, ' ') orelse {
+    // Extract HTTP method and path strictly from the request line
+    const line_end = std.mem.indexOfAny(u8, req[0..bs], "\r\n") orelse bs;
+    const req_line = req[0..line_end];
+    const space1 = std.mem.indexOfScalar(u8, req_line, ' ') orelse {
         try sendHttpError(&writer.interface, 400, "malformed request line");
         return;
     };
-    const method = req[0..space1];
-    const rest = req[space1 + 1 ..];
+    const method = req_line[0..space1];
+    const rest = req_line[space1 + 1 ..];
     const space2 = std.mem.indexOfScalar(u8, rest, ' ') orelse {
         try sendHttpError(&writer.interface, 400, "malformed request line");
         return;
     };
-    const path = rest[0..space2];
+    const raw_path = rest[0..space2];
+    const path = if (std.mem.indexOfScalar(u8, raw_path, '?')) |q| raw_path[0..q] else raw_path;
 
     // Handle OPTIONS (CORS preflight)
     if (std.mem.eql(u8, method, "OPTIONS")) {
@@ -137,12 +200,12 @@ fn handleConnection(
     // 1. GET /v1/models or /models
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
         const json_prefix = "{\"object\":\"list\",\"data\":[{\"id\":\"";
-        var body_buf: [1024]u8 = undefined;
-        var body_w: Io.Writer = .fixed(&body_buf);
-        try body_w.writeAll(json_prefix);
-        try writeJsonEscaped(&body_w, cfg.model_id);
-        try body_w.print("\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"zinfer\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ g.st.ctx, g.st.model.cfg.ctx_train });
-        const body = body_w.buffered();
+        var body_alloc: Io.Writer.Allocating = .init(gpa);
+        defer body_alloc.deinit();
+        try body_alloc.writer.writeAll(json_prefix);
+        try writeJsonEscaped(&body_alloc.writer, cfg.model_id);
+        try body_alloc.writer.print("\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"zinfer\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ g.st.ctx, g.st.model.cfg.ctx_train });
+        const body = body_alloc.writer.buffered();
 
         try writer.interface.print(
             "HTTP/1.1 200 OK\r\n" ++
@@ -182,11 +245,7 @@ fn handleConnection(
         std.mem.eql(u8, path, "/v1/responses") or
         std.mem.eql(u8, path, "/responses")))
     {
-        const bs = body_start orelse {
-            try sendHttpError(&writer.interface, 400, "missing request body");
-            return;
-        };
-        const body = req[bs..];
+        const body = req[bs .. bs + cl];
         const is_responses_api = std.mem.indexOf(u8, path, "responses") != null;
 
         try handleChatCompletion(gpa, &writer.interface, body, g, cfg, is_responses_api);
@@ -201,20 +260,28 @@ fn sendHttpError(w: *Io.Writer, status_code: u16, message: []const u8) !void {
     const status_text = switch (status_code) {
         400 => "Bad Request",
         404 => "Not Found",
+        413 => "Payload Too Large",
         422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         else => "Error",
     };
+    var body_buf: [1024]u8 = undefined;
+    var body_w: Io.Writer = .fixed(&body_buf);
+    try body_w.writeAll("{\"error\":{\"message\":\"");
+    try writeJsonEscaped(&body_w, message);
+    try body_w.print("\",\"type\":\"invalid_request_error\",\"code\":{d}}}}}\n", .{status_code});
+    const body = body_w.buffered();
+
     try w.print(
         "HTTP/1.1 {d} {s}\r\n" ++
             "Content-Type: application/json\r\n" ++
+            "Content-Length: {d}\r\n" ++
             "Access-Control-Allow-Origin: *\r\n" ++
-            "Connection: close\r\n\r\n" ++
-            "{{\"error\":{{\"message\":\"",
-        .{ status_code, status_text },
+            "Connection: close\r\n\r\n{s}",
+        .{ status_code, status_text, body.len, body },
     );
-    try writeJsonEscaped(w, message);
-    try w.print("\",\"type\":\"invalid_request_error\",\"code\":{d}}}}}\n", .{status_code});
     try w.flush();
 }
 
@@ -331,6 +398,15 @@ fn extractTextContent(gpa: std.mem.Allocator, content_val: std.json.Value, out: 
     }
 }
 
+fn jsonFloat(v: std.json.Value) ?f32 {
+    const f: f32 = switch (v) {
+        .float => |x| @floatCast(x),
+        .integer => |x| @floatFromInt(x),
+        else => return null,
+    };
+    return if (std.math.isFinite(f)) f else null;
+}
+
 fn handleChatCompletion(
     gpa: std.mem.Allocator,
     w: *Io.Writer,
@@ -360,9 +436,13 @@ fn handleChatCompletion(
 
     var max_tokens: usize = 1024;
     if (root.object.get("max_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) max_tokens = @intCast(mt.integer);
+        if (mt == .integer and mt.integer > 0) {
+            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
+        }
     } else if (root.object.get("max_output_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) max_tokens = @intCast(mt.integer);
+        if (mt == .integer and mt.integer > 0) {
+            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
+        }
     }
 
     // Apply request-level sampling parameters with restoration on exit
@@ -370,45 +450,79 @@ fn handleChatCompletion(
     defer g.smp.p = orig_params;
     const orig_draft_k = g.draft_k;
     defer g.draft_k = orig_draft_k;
+    const orig_rng = g.smp.rng;
+    defer g.smp.rng = orig_rng;
 
     if (root.object.get("draft") orelse root.object.get("lookup")) |dv| {
-        if (dv == .integer and dv.integer >= 0) g.draft_k = @intCast(dv.integer);
+        if (dv == .integer and dv.integer >= 0) {
+            if (std.math.cast(usize, dv.integer)) |v| g.draft_k = v;
+        }
     }
     if (root.object.get("temperature")) |tv| {
-        if (tv == .float) g.smp.p.temp = @floatCast(tv.float) else if (tv == .integer) g.smp.p.temp = @floatFromInt(tv.integer);
+        if (jsonFloat(tv)) |v| if (v >= 0.0) {
+            g.smp.p.temp = v;
+        };
     }
     if (root.object.get("top_p")) |pv| {
-        if (pv == .float) g.smp.p.top_p = @floatCast(pv.float) else if (pv == .integer) g.smp.p.top_p = @floatFromInt(pv.integer);
+        if (jsonFloat(pv)) |v| if (v > 0.0 and v <= 1.0) {
+            g.smp.p.top_p = v;
+        };
     }
     if (root.object.get("top_k")) |kv| {
-        if (kv == .integer and kv.integer >= 0) g.smp.p.top_k = @intCast(kv.integer);
+        if (kv == .integer and kv.integer >= 0) {
+            if (std.math.cast(usize, kv.integer)) |v| g.smp.p.top_k = v;
+        }
     }
     if (root.object.get("min_p")) |mp| {
-        if (mp == .float) g.smp.p.min_p = @floatCast(mp.float) else if (mp == .integer) g.smp.p.min_p = @floatFromInt(mp.integer);
+        if (jsonFloat(mp)) |v| if (v >= 0.0 and v <= 1.0) {
+            g.smp.p.min_p = v;
+        };
     }
     if (root.object.get("repeat_penalty")) |rp| {
-        if (rp == .float) g.smp.p.repeat_penalty = @floatCast(rp.float);
+        const v = jsonFloat(rp) orelse {
+            try sendHttpError(w, 400, "invalid repeat_penalty");
+            return;
+        };
+        if (!(v > 0.0)) {
+            try sendHttpError(w, 400, "repeat_penalty must be > 0");
+            return;
+        }
+        g.smp.p.repeat_penalty = v;
     }
     if (root.object.get("dry_multiplier")) |dm| {
-        if (dm == .float) g.smp.p.dry_multiplier = @floatCast(dm.float) else if (dm == .integer) g.smp.p.dry_multiplier = @floatFromInt(dm.integer);
+        if (jsonFloat(dm)) |v| if (v >= 0.0) {
+            g.smp.p.dry_multiplier = v;
+        };
     }
     if (root.object.get("dry_base")) |db| {
-        if (db == .float) g.smp.p.dry_base = @floatCast(db.float) else if (db == .integer) g.smp.p.dry_base = @floatFromInt(db.integer);
+        if (jsonFloat(db)) |v| if (v >= 1.0) {
+            g.smp.p.dry_base = v;
+        };
     }
     if (root.object.get("dry_allowed_length")) |dl| {
-        if (dl == .integer and dl.integer >= 0) g.smp.p.dry_allowed_length = @intCast(dl.integer);
+        if (dl == .integer and dl.integer >= 0) {
+            if (std.math.cast(usize, dl.integer)) |v| g.smp.p.dry_allowed_length = v;
+        }
     }
     if (root.object.get("dry_range")) |dr| {
-        if (dr == .integer and dr.integer >= 0) g.smp.p.dry_range = @intCast(dr.integer);
+        if (dr == .integer and dr.integer >= 0) {
+            if (std.math.cast(usize, dr.integer)) |v| g.smp.p.dry_range = v;
+        }
     }
     if (root.object.get("xtc_probability") orelse root.object.get("xtc_p")) |xp| {
-        if (xp == .float) g.smp.p.xtc_probability = @floatCast(xp.float) else if (xp == .integer) g.smp.p.xtc_probability = @floatFromInt(xp.integer);
+        if (jsonFloat(xp)) |v| if (v >= 0.0 and v <= 1.0) {
+            g.smp.p.xtc_probability = v;
+        };
     }
     if (root.object.get("xtc_threshold") orelse root.object.get("xtc_t")) |xt| {
-        if (xt == .float) g.smp.p.xtc_threshold = @floatCast(xt.float) else if (xt == .integer) g.smp.p.xtc_threshold = @floatFromInt(xt.integer);
+        if (jsonFloat(xt)) |v| if (v > 0.0 and v <= 0.5) {
+            g.smp.p.xtc_threshold = v;
+        };
     }
     if (root.object.get("xtc_min_keep")) |mk| {
-        if (mk == .integer and mk.integer >= 1) g.smp.p.xtc_min_keep = @intCast(mk.integer);
+        if (mk == .integer and mk.integer >= 1) {
+            if (std.math.cast(usize, mk.integer)) |v| g.smp.p.xtc_min_keep = v;
+        }
     }
     if (root.object.get("seed")) |sd| {
         if (sd == .integer and sd.integer >= 0) g.smp.rng = .init(@intCast(sd.integer));
@@ -526,11 +640,14 @@ fn handleChatCompletion(
 
         var sink: SseSink = .{ .w = w, .responses = is_responses_api };
         var finish_reason: []const u8 = "stop";
-        _ = g.runPrompt(tokens.items, max_tokens, &sink) catch |e| {
-            if (e == error.ContextFull) {
+        const eog = g.runPrompt(tokens.items, max_tokens, &sink) catch |e| switch (e) {
+            error.ContextFull => blk: {
                 finish_reason = "length";
-            }
+                break :blk null;
+            },
+            else => return e,
         };
+        if (eog == null) finish_reason = "length";
         try sink.flushPending();
 
         if (is_responses_api) {
@@ -544,42 +661,66 @@ fn handleChatCompletion(
         var resp_text: std.ArrayList(u8) = .empty;
         defer resp_text.deinit(gpa);
         var finish_reason: []const u8 = "stop";
-        _ = g.runPrompt(tokens.items, max_tokens, BufSink{ .gpa = gpa, .buf = &resp_text }) catch |e| {
-            if (e == error.ContextFull) {
+        const eog = g.runPrompt(tokens.items, max_tokens, BufSink{ .gpa = gpa, .buf = &resp_text }) catch |e| switch (e) {
+            error.ContextFull => blk: {
                 finish_reason = "length";
-            }
+                break :blk null;
+            },
+            else => {
+                try sendHttpError(w, 500, "generation failed");
+                return;
+            },
         };
+        if (eog == null) finish_reason = "length";
 
+        var resp_alloc: Io.Writer.Allocating = .init(gpa);
+        defer resp_alloc.deinit();
         if (is_responses_api) {
-            try w.print(
-                "HTTP/1.1 200 OK\r\n" ++
-                    "Content-Type: application/json\r\n" ++
-                    "Access-Control-Allow-Origin: *\r\n" ++
-                    "Connection: close\r\n\r\n" ++
-                    "{{\"id\":\"resp-zinfer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"",
-                .{},
+            try resp_alloc.writer.writeAll(
+                "{\"id\":\"resp-zinfer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"",
             );
-            try writeJsonEscaped(w, resp_text.items);
-            try w.print(
-                "\"}}]}}],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}",
+            try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
+            try resp_alloc.writer.writeAll("\"}]}],\"usage\":{\"input_tokens\":");
+            try resp_alloc.writer.print(
+                "{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}",
                 .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
             );
         } else {
-            try w.print(
-                "HTTP/1.1 200 OK\r\n" ++
-                    "Content-Type: application/json\r\n" ++
-                    "Access-Control-Allow-Origin: *\r\n" ++
-                    "Connection: close\r\n\r\n" ++
-                    "{{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"",
-                .{},
+            try resp_alloc.writer.writeAll(
+                "{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
             );
-            try writeJsonEscaped(w, resp_text.items);
-            try w.print(
-                "\"}},\"finish_reason\":\"{s}\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
-                .{ finish_reason, tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
+            try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
+            try resp_alloc.writer.writeAll("\"},\"finish_reason\":\"");
+            try resp_alloc.writer.writeAll(finish_reason);
+            try resp_alloc.writer.writeAll("\"}],\"usage\":{\"prompt_tokens\":");
+            try resp_alloc.writer.print(
+                "{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}}}",
+                .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
             );
         }
+        const json_body = resp_alloc.writer.buffered();
+        try w.print(
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: application/json\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "Access-Control-Allow-Origin: *\r\n" ++
+                "Connection: close\r\n\r\n{s}",
+            .{ json_body.len, json_body },
+        );
         try w.flush();
     }
     g.report();
+}
+
+test "parseHttpHeaders validates Content-Length and Transfer-Encoding" {
+    try std.testing.expectEqual(@as(usize, 42), try parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\n\r\n"));
+    try std.testing.expectEqual(@as(usize, 42), try parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 42\r\nContent-Length: 42\r\n\r\n"));
+    try std.testing.expectEqual(@as(usize, 0), try parseHttpHeaders("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+
+    try std.testing.expectError(error.PayloadTooLarge, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"));
+    try std.testing.expectError(error.PayloadTooLarge, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n"));
+    try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n"));
+    try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: \r\n\r\n"));
+    try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"));
+    try std.testing.expectError(error.NotImplemented, parseHttpHeaders("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"));
 }

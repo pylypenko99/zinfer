@@ -68,7 +68,6 @@ pub const Writer = struct {
             .chatml, .lfm => try w.buf.print(w.gpa, "<|im_start|>{s}\n{s}<|im_end|>\n", .{ role, msg }),
             .gemma, .gemma4 => {
                 if (std.mem.eql(u8, role, "system")) {
-                    w.system.clearRetainingCapacity();
                     try w.system.print(w.gpa, "{s}\n\n", .{msg});
                     return;
                 }
@@ -85,6 +84,12 @@ pub const Writer = struct {
     /// Opens the assistant turn to generate. With a think token, `no_think`
     /// starts it with an empty think block (each template's enable_thinking).
     pub fn assistantHeader(w: *Writer, has_think: bool, no_think: bool) !void {
+        if ((w.tpl == .gemma or w.tpl == .gemma4) and w.system.items.len > 0) {
+            const open_tag = if (w.tpl == .gemma4) "<|turn>" else "<start_of_turn>";
+            const close_tag = if (w.tpl == .gemma4) "<turn|>" else "<end_of_turn>";
+            try w.buf.print(w.gpa, "{s}user\n{s}{s}\n", .{ open_tag, std.mem.trim(u8, w.system.items, &std.ascii.whitespace), close_tag });
+            w.system.clearRetainingCapacity();
+        }
         try w.buf.appendSlice(w.gpa, switch (w.tpl) {
             .llama3 => "<|start_header_id|>assistant<|end_header_id|>\n\n",
             .chatml, .lfm => "<|im_start|>assistant\n",
@@ -100,3 +105,21 @@ pub const Writer = struct {
         }
     }
 };
+
+test "chat.Writer preserves consecutive and trailing system messages on Gemma/Gemma4" {
+    const gpa = std.testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    var w: Writer = .{ .gpa = gpa, .buf = &buf, .tpl = .gemma4 };
+    defer w.deinit();
+    try w.turn("system", "Rule 1.");
+    try w.turn("system", "Rule 2.");
+    try w.turn("user", "Hi");
+    try std.testing.expectEqualStrings("<|turn>user\nRule 1.\n\nRule 2.\n\nHi<turn|>\n", buf.items);
+
+    buf.clearRetainingCapacity();
+    try w.turn("system", "Trailing system");
+    try w.assistantHeader(false, false);
+    try std.testing.expectEqualStrings("<|turn>user\nTrailing system<turn|>\n<|turn>model\n", buf.items);
+}

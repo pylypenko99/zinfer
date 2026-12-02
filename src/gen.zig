@@ -72,6 +72,12 @@ pub const Gen = struct {
         g.gpa.free(g.snaps);
     }
 
+    fn resetGrammar(g: *Gen) void {
+        if (g.json_validator) |*jv| {
+            jv.* = if (jv.is_object_only) .initObjectOnly() else .initAny();
+        }
+    }
+
     /// Forget the context of both models and the repeat-penalty history.
     pub fn reset(g: *Gen) void {
         g.st.reset();
@@ -79,6 +85,7 @@ pub const Gen = struct {
         g.smp.reset();
         g.cached.clearRetainingCapacity();
         g.n_snaps = 0;
+        g.resetGrammar();
     }
 
     /// Feed `input` after the current context, then sample up to `n` tokens,
@@ -105,8 +112,12 @@ pub const Gen = struct {
         if (prompt.len == 0) return 0;
         // If sliding-window attention has wrapped around, earlier keys are overwritten in ring buffer
         if (g.st.model.cfg.swa_window > 0 and g.st.pos > g.st.model.cfg.swa_window) return 0;
+        if (g.draft_st) |d| {
+            if (d.model.cfg.swa_window > 0 and d.pos > d.model.cfg.swa_window) return 0;
+        }
         const shared = std.mem.indexOfDiff(u32, g.cached.items, prompt) orelse prompt.len;
-        const limit = @min(shared, prompt.len - 1);
+        var limit = @min(shared, prompt.len - 1);
+        if (g.draft_st) |d| limit = @min(limit, d.pos);
         if (g.st.conv_state.len == 0 or limit == g.st.pos) return limit;
         if (g.n_snaps == 0 or limit < g.snap_pos) return 0;
         return g.snap_pos + @min(limit - g.snap_pos, g.n_snaps - 1);
@@ -126,25 +137,41 @@ pub const Gen = struct {
         }
         // The draft mirrors the target cache and has no short-conv layers.
         if (g.draft_st) |d| {
-            if (keep <= d.pos) d.truncate(keep, &.{}) else d.reset();
+            if (keep <= d.pos) d.truncate(keep, &.{}) else {
+                g.reset();
+                return;
+            }
         }
         g.cached.shrinkRetainingCapacity(keep);
     }
 
     pub const CacheHeader = extern struct {
         magic: [8]u8 = "ZINFCACH".*,
-        version: u32 = 1,
+        version: u32 = 2,
         arch: u32,
         n_layers: u32,
         dim: u32,
         n_heads: u32,
         n_kv_heads: u32,
         head_dim: u32,
+        key_length_swa: u32,
         vocab: u32,
         kv_format: u32,
+        swa_window: u32,
+        n_rot: u32,
+        shared_kv_layers: u32,
+        ctx_train: u32,
+        bmax: u32,
+        _pad: u32 = 0,
         pos: u64,
         n_tokens: u64,
         conv_len: u64,
+        snap_pos: u64,
+        n_snaps: u64,
+
+        comptime {
+            std.debug.assert(@sizeOf(CacheHeader) == 8 + 16 * 4 + 5 * 8);
+        }
     };
 
     pub fn saveCache(g: *Gen, path: []const u8) !void {
@@ -162,11 +189,19 @@ pub const Gen = struct {
             .n_heads = @intCast(c.n_heads),
             .n_kv_heads = @intCast(c.n_kv_heads),
             .head_dim = @intCast(c.head_dim),
+            .key_length_swa = @intCast(c.key_length_swa),
             .vocab = @intCast(c.vocab),
             .kv_format = @intFromEnum(st.cache_type),
+            .swa_window = @intCast(c.swa_window),
+            .n_rot = @intCast(c.n_rot),
+            .shared_kv_layers = @intCast(c.shared_kv_layers),
+            .ctx_train = @intCast(c.ctx_train),
+            .bmax = @intCast(st.bmax),
             .pos = @intCast(st.pos),
             .n_tokens = @intCast(g.cached.items.len),
             .conv_len = @intCast(st.conv_state.len),
+            .snap_pos = @intCast(g.snap_pos),
+            .n_snaps = @intCast(g.n_snaps),
         };
         var hasher = std.hash.XxHash64.init(0);
         hasher.update(std.mem.asBytes(&hdr));
@@ -181,11 +216,17 @@ pub const Gen = struct {
             const slice = std.mem.sliceAsBytes(st.conv_state);
             hasher.update(slice);
             try writer.interface.writeAll(slice);
+            if (g.n_snaps > 0) {
+                const snap_slice = std.mem.sliceAsBytes(g.snaps[0 .. g.n_snaps * st.conv_state.len]);
+                hasher.update(snap_slice);
+                try writer.interface.writeAll(snap_slice);
+            }
         }
 
         for (st.model.layers) |*L| {
             switch (L.mixer) {
                 .attention => |*A| {
+                    if (!A.has_kv) continue;
                     const h_dim = if (A.head_dim > 0) A.head_dim else c.head_dim;
                     const tb_k: usize = switch (st.cache_type) {
                         .f16 => h_dim * 32,
@@ -230,9 +271,12 @@ pub const Gen = struct {
         var reader = file.reader(g.io, &buf);
 
         var hdr: CacheHeader = undefined;
-        try reader.interface.readSliceAll(std.mem.asBytes(&hdr));
+        reader.interface.readSliceAll(std.mem.asBytes(&hdr)) catch |e| switch (e) {
+            error.EndOfStream => return error.InvalidCache,
+            else => return e,
+        };
 
-        if (!std.mem.eql(u8, &hdr.magic, "ZINFCACH") or hdr.version != 1) return error.InvalidCache;
+        if (!std.mem.eql(u8, &hdr.magic, "ZINFCACH") or hdr.version != 2) return error.InvalidCache;
 
         var hasher = std.hash.XxHash64.init(0);
         hasher.update(std.mem.asBytes(&hdr));
@@ -245,32 +289,65 @@ pub const Gen = struct {
             hdr.n_heads != c.n_heads or
             hdr.n_kv_heads != c.n_kv_heads or
             hdr.head_dim != c.head_dim or
+            hdr.key_length_swa != c.key_length_swa or
             hdr.vocab != c.vocab or
-            hdr.kv_format != @intFromEnum(st.cache_type))
+            hdr.kv_format != @intFromEnum(st.cache_type) or
+            hdr.swa_window != c.swa_window or
+            hdr.n_rot != c.n_rot or
+            hdr.shared_kv_layers != c.shared_kv_layers or
+            hdr.ctx_train != c.ctx_train or
+            (c.swa_window > 0 and hdr.bmax != st.bmax))
         {
             return error.IncompatibleCache;
         }
 
         if (hdr.pos > st.ctx) return error.ContextFull;
+        if (hdr.n_tokens != hdr.pos) return error.InvalidCache;
+        if (hdr.conv_len != st.conv_state.len) return error.IncompatibleCache;
+        if (hdr.n_snaps > model_mod.max_spec + 1) return error.InvalidCache;
 
         g.reset();
+        errdefer g.reset();
         try g.cached.resize(g.gpa, @intCast(hdr.n_tokens));
         if (hdr.n_tokens > 0) {
             const slice = std.mem.sliceAsBytes(g.cached.items);
-            try reader.interface.readSliceAll(slice);
+            reader.interface.readSliceAll(slice) catch |e| switch (e) {
+                error.EndOfStream => return error.InvalidCache,
+                else => return e,
+            };
             hasher.update(slice);
+            for (g.cached.items) |t| if (t >= c.vocab) return error.InvalidCache;
         }
-        if (hdr.conv_len > 0) {
-            if (hdr.conv_len != st.conv_state.len) return error.IncompatibleCache;
+        if (st.conv_state.len > 0) {
             const slice = std.mem.sliceAsBytes(st.conv_state);
-            try reader.interface.readSliceAll(slice);
+            reader.interface.readSliceAll(slice) catch |e| switch (e) {
+                error.EndOfStream => return error.InvalidCache,
+                else => return e,
+            };
             hasher.update(slice);
+            if (hdr.n_snaps > 0) {
+                const n_snaps: usize = @intCast(hdr.n_snaps);
+                const snap_elems = n_snaps * st.conv_state.len;
+                if (g.snaps.len < snap_elems) {
+                    if (g.snaps.len > 0) g.gpa.free(g.snaps);
+                    g.snaps = try g.gpa.alloc(f32, (model_mod.max_spec + 1) * st.conv_state.len);
+                }
+                const snap_slice = std.mem.sliceAsBytes(g.snaps[0..snap_elems]);
+                reader.interface.readSliceAll(snap_slice) catch |e| switch (e) {
+                    error.EndOfStream => return error.InvalidCache,
+                    else => return e,
+                };
+                hasher.update(snap_slice);
+                g.snap_pos = @intCast(hdr.snap_pos);
+                g.n_snaps = n_snaps;
+            }
         }
 
         const pos: usize = @intCast(hdr.pos);
         for (st.model.layers) |*L| {
             switch (L.mixer) {
                 .attention => |*A| {
+                    if (!A.has_kv) continue;
                     const h_dim = if (A.head_dim > 0) A.head_dim else c.head_dim;
                     const tb_k: usize = switch (st.cache_type) {
                         .f16 => h_dim * 32,
@@ -294,9 +371,15 @@ pub const Gen = struct {
                         const base_v = st.vCacheIndex(A.kv_slot, kh);
                         const k_slice = st.k_cache[base_k .. base_k + k_bytes_per_head];
                         const v_slice = st.v_cache[base_v .. base_v + v_bytes_per_head];
-                        try reader.interface.readSliceAll(k_slice);
+                        reader.interface.readSliceAll(k_slice) catch |e| switch (e) {
+                            error.EndOfStream => return error.InvalidCache,
+                            else => return e,
+                        };
                         hasher.update(k_slice);
-                        try reader.interface.readSliceAll(v_slice);
+                        reader.interface.readSliceAll(v_slice) catch |e| switch (e) {
+                            error.EndOfStream => return error.InvalidCache,
+                            else => return e,
+                        };
                         hasher.update(v_slice);
                     }
                 },
@@ -306,21 +389,15 @@ pub const Gen = struct {
 
         var stored_checksum: u64 = undefined;
         reader.interface.readSliceAll(std.mem.asBytes(&stored_checksum)) catch |e| switch (e) {
-            error.EndOfStream => {
-                st.pos = pos;
-                if (g.draft_st) |d| {
-                    d.reset();
-                    if (g.cached.items.len > 0) _ = d.forwardN(g.cached.items, 0) catch {};
-                }
-                return;
-            },
+            error.EndOfStream => return error.InvalidCache,
             else => return e,
         };
         if (stored_checksum != hasher.final()) return error.InvalidCacheChecksum;
         st.pos = pos;
+        for (g.cached.items) |t| g.smp.accept(t);
         if (g.draft_st) |d| {
             d.reset();
-            if (g.cached.items.len > 0) _ = d.forwardN(g.cached.items, 0) catch {};
+            if (g.cached.items.len > 0) _ = try d.forwardN(g.cached.items, 0);
         }
     }
 
@@ -328,13 +405,16 @@ pub const Gen = struct {
     /// sample as `run` does. With `snapshot`, the short-conv states at the end
     /// of the prompt are saved for the next `runPrompt`.
     fn generate(g: *Gen, prompt: []const u32, keep: usize, snapshot: bool, n: usize, sink: anytype) !?u32 {
+        if (prompt.len == 0) return null;
         std.debug.assert(g.cached.items.len == g.st.pos and keep < prompt.len);
+        g.resetGrammar();
         const base = g.st.pos - keep;
         var history: std.ArrayList(u32) = .empty;
         defer history.deinit(g.gpa);
         const eog = g.decode(prompt, keep, snapshot, n, sink, &history) catch |e| {
             // An interrupted round can leave unverified drafts in the caches.
-            if (e != error.ContextFull) g.reset();
+            const desync = g.st.pos != g.cached.items.len or (g.draft_st != null and g.draft_st.?.pos != g.st.pos);
+            if (e != error.ContextFull or desync) g.reset();
             return e;
         };
         // Tokens enter the cache in `history` order, so it holds a prefix of it.
@@ -432,6 +512,10 @@ pub const Gen = struct {
     };
 
     fn decode(g: *Gen, prompt: []const u32, keep: usize, snapshot: bool, n: usize, sink: anytype, history: *std.ArrayList(u32)) !?u32 {
+        const prev_disable_prune = g.st.disable_prune;
+        if (g.json_validator != null) g.st.disable_prune = true;
+        defer g.st.disable_prune = prev_disable_prune;
+
         var timer: Timer = .start(g.io);
         const feed = prompt[keep..];
         const logits = if (snapshot) try g.prefillSnapshots(feed) else try g.st.forward(feed);
@@ -445,7 +529,7 @@ pub const Gen = struct {
 
         if (g.prompt_cache_save) |save_path| {
             // Populate cached prefix with prompt before saving
-            g.cached.shrinkRetainingCapacity(keep);
+            g.cached.shrinkRetainingCapacity(g.st.pos - feed.len);
             try g.cached.appendSlice(g.gpa, feed);
             try g.saveCache(save_path);
             g.prompt_cache_save = null;
@@ -504,6 +588,7 @@ pub const Gen = struct {
                         const avail = @min(tree_pending_len, max_draft);
                         @memcpy(draft_buf[0..avail], tree_pending_buf[0..avail]);
                         tree_pending_len = 0;
+                        cand_tree.count = 0;
                         break :blk avail;
                     }
                     sampler_mod.PromptLookup.buildTree(history.items, max_draft, &cand_tree);
@@ -517,6 +602,8 @@ pub const Gen = struct {
             };
 
             if (k == 0) {
+                tree_pending_len = 0;
+                cand_tree.count = 0;
                 const l = try g.st.forward(&.{cur_tok});
                 // Keep the draft level with the target unless its round above
                 // already consumed cur_tok (first draft sample was EOG).
@@ -563,11 +650,13 @@ pub const Gen = struct {
                         next_cur = pred;
                         // Tree speculation: if target model diverged to an alternative hypothesis,
                         // seed the next round's draft from that hypothesis branch.
-                        if (cand_tree.findAlternative(pred)) |alt| {
-                            if (alt.len > 1) {
-                                const tail_len = @min(alt.len - 1, max_spec_draft);
-                                @memcpy(tree_pending_buf[0..tail_len], alt.tokens[1 .. 1 + tail_len]);
-                                tree_pending_len = tail_len;
+                        if (d == null and accepted_count == 0 and cand_tree.count > 0) {
+                            if (cand_tree.findAlternative(pred)) |alt| {
+                                if (alt.len > 1) {
+                                    const tail_len = @min(alt.len - 1, max_spec_draft);
+                                    @memcpy(tree_pending_buf[0..tail_len], alt.tokens[1 .. 1 + tail_len]);
+                                    tree_pending_len = tail_len;
+                                }
                             }
                         }
                         break;
@@ -664,6 +753,7 @@ test "reusablePrefix" {
     fake_model.cfg.swa_window = 0;
     fake_st.model = &fake_model;
     g.st = &fake_st;
+    g.draft_st = null;
     g.cached = .empty;
     var list: std.ArrayList(u32) = .empty;
     defer list.deinit(std.testing.allocator);
@@ -715,8 +805,8 @@ test "saveCache and loadCache roundtrip" {
     layer.mixer = .{
         .attention = .{
             .wq = undefined,
-            .wk = undefined,
-            .wv = undefined,
+            .wk = null,
+            .wv = null,
             .wo = undefined,
             .gate = null,
             .bq = null,
@@ -728,6 +818,7 @@ test "saveCache and loadCache roundtrip" {
             .n_kv_heads = 1,
             .kv_slot = 0,
             .head_dim = 32,
+            .has_kv = true,
         },
     };
     model.layers = (&layer)[0..1];
@@ -737,14 +828,15 @@ test "saveCache and loadCache roundtrip" {
     var st: model_mod.State = undefined;
     st.model = &model;
     st.ctx = 256;
+    st.bmax = 512;
     st.cache_type = .f16;
     st.pos = 32; // 2 tiles of 16 tokens
     st.conv_state = &.{};
     st.conv_checkpoint = &.{};
 
-    var slot_tiles = [_]usize{ 16 };
-    var slot_strides = [_]usize{ 16 * 32 * 32 };
-    var slot_offsets = [_]usize{ 0 };
+    var slot_tiles = [_]usize{16};
+    var slot_strides = [_]usize{16 * 32 * 32};
+    var slot_offsets = [_]usize{0};
     st.slot_tiles = &slot_tiles;
     st.slot_strides = &slot_strides;
     st.slot_offsets = &slot_offsets;
@@ -773,7 +865,9 @@ test "saveCache and loadCache roundtrip" {
     g.smp = &smp;
     g.cached = cached_toks;
     g.draft_st = null;
+    g.json_validator = null;
     g.snaps = &.{};
+    g.snap_pos = 0;
     g.n_snaps = 0;
 
     const test_cache_path = "test_prompt.cache";
@@ -789,6 +883,7 @@ test "saveCache and loadCache roundtrip" {
     var st2: model_mod.State = undefined;
     st2.model = &model;
     st2.ctx = 256;
+    st2.bmax = 512;
     st2.cache_type = .f16;
     st2.pos = 0;
     st2.conv_state = &.{};
@@ -814,7 +909,9 @@ test "saveCache and loadCache roundtrip" {
     g2.cached = .empty;
     defer g2.cached.deinit(gpa);
     g2.draft_st = null;
+    g2.json_validator = null;
     g2.snaps = &.{};
+    g2.snap_pos = 0;
     g2.n_snaps = 0;
 
     try g2.loadCache(test_cache_path);
@@ -840,6 +937,66 @@ test "saveCache and loadCache roundtrip" {
     st2.model = &model;
     st2.ctx = 16;
     try std.testing.expectError(error.ContextFull, g2.loadCache(test_cache_path));
+
+    // Restore valid ctx for corruption & truncation checks
+    st2.ctx = 256;
+    const raw_bytes = try std.Io.Dir.cwd().readFileAlloc(io, test_cache_path, gpa, .unlimited);
+    defer gpa.free(raw_bytes);
+
+    // 1. Truncated checksum trailer must fail with InvalidCache and reset state cleanly
+    {
+        const trunc_path = "test_prompt_trunc.cache";
+        defer std.Io.Dir.cwd().deleteFile(io, trunc_path) catch {};
+        const tf = try std.Io.Dir.cwd().createFile(io, trunc_path, .{});
+        try tf.writeStreamingAll(io, raw_bytes[0 .. raw_bytes.len - 4]);
+        tf.close(io);
+        try std.testing.expectError(error.InvalidCache, g2.loadCache(trunc_path));
+        try std.testing.expectEqual(@as(usize, 0), st2.pos);
+        try std.testing.expectEqual(@as(usize, 0), g2.cached.items.len);
+    }
+
+    // 2. Corrupted checksum must fail with InvalidCacheChecksum and reset state cleanly
+    {
+        const bad_crc_path = "test_prompt_badcrc.cache";
+        defer std.Io.Dir.cwd().deleteFile(io, bad_crc_path) catch {};
+        const copy = try gpa.dupe(u8, raw_bytes);
+        defer gpa.free(copy);
+        copy[copy.len - 1] ^= 0xFF;
+        const cf = try std.Io.Dir.cwd().createFile(io, bad_crc_path, .{});
+        try cf.writeStreamingAll(io, copy);
+        cf.close(io);
+        try std.testing.expectError(error.InvalidCacheChecksum, g2.loadCache(bad_crc_path));
+        try std.testing.expectEqual(@as(usize, 0), st2.pos);
+        try std.testing.expectEqual(@as(usize, 0), g2.cached.items.len);
+    }
+
+    // 3. Mismatched n_tokens != pos must fail with InvalidCache
+    {
+        const bad_ntok_path = "test_prompt_badntok.cache";
+        defer std.Io.Dir.cwd().deleteFile(io, bad_ntok_path) catch {};
+        const copy = try gpa.dupe(u8, raw_bytes);
+        defer gpa.free(copy);
+        const hdr_ptr: *Gen.CacheHeader = @ptrCast(@alignCast(copy.ptr));
+        hdr_ptr.n_tokens = 999999;
+        const nf = try std.Io.Dir.cwd().createFile(io, bad_ntok_path, .{});
+        try nf.writeStreamingAll(io, copy);
+        nf.close(io);
+        try std.testing.expectError(error.InvalidCache, g2.loadCache(bad_ntok_path));
+    }
+
+    // 4. Out-of-range cached token id (>= vocab) must fail with InvalidCache
+    {
+        const bad_tok_path = "test_prompt_badtok.cache";
+        defer std.Io.Dir.cwd().deleteFile(io, bad_tok_path) catch {};
+        const copy = try gpa.dupe(u8, raw_bytes);
+        defer gpa.free(copy);
+        const tok_offset = @sizeOf(Gen.CacheHeader);
+        std.mem.writeInt(u32, copy[tok_offset..][0..4], 5000, .little);
+        const bf = try std.Io.Dir.cwd().createFile(io, bad_tok_path, .{});
+        try bf.writeStreamingAll(io, copy);
+        bf.close(io);
+        try std.testing.expectError(error.InvalidCache, g2.loadCache(bad_tok_path));
+    }
 }
 
 test "AdaptiveDraft feedback control" {

@@ -89,12 +89,14 @@ pub const Sampler = struct {
     }
 
     fn applyPenalty(s: *const Sampler, logits: []f32) void {
-        if (s.p.repeat_penalty == 1) return;
+        if (!(s.p.repeat_penalty > 0.0) or !std.math.isFinite(s.p.repeat_penalty) or s.p.repeat_penalty == 1.0) return;
         const n = @min(s.n_recent, repeat_last_n);
         for (s.recent[0..n], 0..) |tok, i| {
             // Each distinct token is penalized once.
+            if (tok >= logits.len) continue;
             if (std.mem.indexOfScalar(u32, s.recent[0..i], tok) != null) continue;
             const l = &logits[tok];
+            if (!std.math.isFinite(l.*)) continue;
             l.* = if (l.* > 0) l.* / s.p.repeat_penalty else l.* * s.p.repeat_penalty;
         }
     }
@@ -102,9 +104,11 @@ pub const Sampler = struct {
     /// DRY (Don't Repeat Yourself) Sampler: linear-time Z-algorithm based repetition
     /// suppression that penalizes continuation tokens extending matching previous n-grams.
     pub fn applyDry(s: *const Sampler, logits: []f32) void {
-        if (s.p.dry_multiplier == 0.0 or s.p.dry_base < 1.0 or s.p.dry_range == 0) return;
+        if (!(s.p.dry_multiplier > 0.0) or !std.math.isFinite(s.p.dry_multiplier) or
+            !(s.p.dry_base >= 1.0) or !std.math.isFinite(s.p.dry_base) or s.p.dry_range == 0) return;
+        const min_len = @max(1, s.p.dry_allowed_length);
         const L: usize = @min(s.n_history, @min(s.p.dry_range, max_history));
-        if (L <= s.p.dry_allowed_length) return;
+        if (L <= min_len) return;
 
         const cur_pos = s.n_history - 1;
 
@@ -117,7 +121,7 @@ pub const Sampler = struct {
                 break;
             }
         }
-        if (rep_limit < s.p.dry_allowed_length) return;
+        if (rep_limit < min_len) return;
 
         // Step 2: Z-algorithm on the reversed token sequence.
         // R[k] is s.history[(cur_pos -% k) & (max_history - 1)].
@@ -140,7 +144,7 @@ pub const Sampler = struct {
                 if (tok_pref != tok_curr) break;
                 z[i] += 1;
             }
-            if (i + z[i] > 0 and i + z[i] - 1 > r) {
+            if (z[i] > 0 and i + z[i] - 1 > r) {
                 l = i;
                 r = i + z[i] - 1;
             }
@@ -154,7 +158,7 @@ pub const Sampler = struct {
 
         for (1..L) |k| {
             const rlen = z[k];
-            if (rlen >= s.p.dry_allowed_length) {
+            if (rlen >= min_len) {
                 const cont_tok = s.history[(cur_pos -% (k - 1)) & (max_history - 1)];
                 if (s.isBreaker(cont_tok)) continue;
 
@@ -175,12 +179,14 @@ pub const Sampler = struct {
         }
 
         // Step 4: Apply exponential penalty to logits
+        const max_penalty: f32 = 1e6;
         const max_exp: f32 = if (s.p.dry_base > 1.0001) 88.0 / @log(s.p.dry_base) else 100.0;
         for (pen_toks[0..n_pen], pen_lens[0..n_pen]) |tok, rlen| {
-            if (tok < logits.len) {
+            if (tok < logits.len and std.math.isFinite(logits[tok])) {
                 const repeat_exp: f32 = @floatFromInt(rlen - s.p.dry_allowed_length);
                 const exp = @min(repeat_exp, max_exp);
-                const penalty = s.p.dry_multiplier * std.math.pow(f32, s.p.dry_base, exp);
+                const raw_pen = s.p.dry_multiplier * std.math.pow(f32, s.p.dry_base, exp);
+                const penalty = if (std.math.isFinite(raw_pen)) @min(raw_pen, max_penalty) else max_penalty;
                 logits[tok] -= penalty;
             }
         }
@@ -188,19 +194,25 @@ pub const Sampler = struct {
 
     /// Pick the next token with its confidence margin; `logits` is modified in place by the penalty.
     pub fn sampleWithMargin(s: *Sampler, logits: []f32) SampleResult {
+        if (logits.len == 0) return .{ .tok = 0, .margin = 0 };
         s.applyPenalty(logits);
         s.applyDry(logits);
-        if (s.p.temp <= 0) return argmaxWithMargin(logits);
+        if (!(s.p.temp > 0)) return argmaxWithMargin(logits);
 
         // Top-k via a small sorted buffer (descending).
         var n: usize = 0;
-        const k = if (s.p.top_k == 0 or s.p.top_k > logits.len) logits.len else s.p.top_k;
+        const k = @min(if (s.p.top_k == 0 or s.p.top_k > logits.len) logits.len else s.p.top_k, s.cand.len);
+        if (k == 0) return argmaxWithMargin(logits);
         if (k == logits.len) {
-            for (logits, 0..) |v, i| s.cand[i] = .{ .id = @intCast(i), .v = v };
-            n = logits.len;
+            for (logits, 0..) |v, i| {
+                if (std.math.isNan(v)) continue;
+                s.cand[n] = .{ .id = @intCast(i), .v = v };
+                n += 1;
+            }
             std.mem.sort(Cand, s.cand[0..n], {}, gt);
         } else {
             for (logits, 0..) |v, i| {
+                if (std.math.isNan(v)) continue;
                 if (n == k and v <= s.cand[k - 1].v) continue;
                 var j = if (n < k) n else k - 1;
                 if (n < k) n += 1;
@@ -208,8 +220,14 @@ pub const Sampler = struct {
                 s.cand[j] = .{ .id = @intCast(i), .v = v };
             }
         }
+        if (n == 0) return .{ .tok = 0, .margin = 0 };
+        const mx = s.cand[0].v;
+        if (!std.math.isFinite(mx)) return .{ .tok = s.cand[0].id, .margin = 0.0 };
+        // Exclude -inf (grammar-masked / vocab-pruned) candidates so they can never be drawn.
+        var finite_n: usize = 1;
+        while (finite_n < n and s.cand[finite_n].v > -std.math.inf(f32)) : (finite_n += 1) {}
+        n = finite_n;
         const c = s.cand[0..n];
-        const mx = c[0].v;
         const margin: f32 = if (n >= 2) mx - c[1].v else 10.0;
 
         // top-p, then min-p, on untempered probabilities (relative to the top one).
@@ -245,9 +263,9 @@ pub const Sampler = struct {
         // prune the top choices with chance `xtc_probability`, encouraging creative
         // and natural phrasing without degrading coherence.
         var start_idx: usize = 0;
-        if (s.p.xtc_probability > 0.0 and s.p.xtc_threshold <= 0.5 and keep >= 2 and total > 0.0) {
+        if (s.p.xtc_probability > 0.0 and s.p.xtc_threshold > 0.0 and s.p.xtc_threshold <= 0.5 and keep >= 2 and total > 0.0) {
             const chance = s.rng.random().float(f32);
-            if (chance <= s.p.xtc_probability) {
+            if (chance < s.p.xtc_probability) {
                 const inv_tot = 1.0 / total;
                 var pos_last: usize = 0;
                 for (c[0..keep], 0..) |e, i| {
@@ -268,11 +286,13 @@ pub const Sampler = struct {
         }
 
         var r = s.rng.random().float(f32) * total;
+        var last_pos: u32 = c[start_idx].id;
         for (c[start_idx..keep]) |e| {
+            if (e.v > 0) last_pos = e.id;
             r -= e.v;
-            if (r <= 0) return .{ .tok = e.id, .margin = margin };
+            if (r <= 0 and e.v > 0) return .{ .tok = e.id, .margin = margin };
         }
-        return .{ .tok = c[keep - 1].id, .margin = margin };
+        return .{ .tok = last_pos, .margin = margin };
     }
 
     /// Pick the next token; `logits` is modified in place by the penalty.
@@ -345,10 +365,13 @@ pub const CandidateTree = struct {
     }
 
     pub fn findAlternative(self: *const CandidateTree, first_tok: u32) ?*const CandidateBranch {
+        var best_branch: ?*const CandidateBranch = null;
         for (self.branches[0..self.count]) |*b| {
-            if (b.len > 1 and b.tokens[0] == first_tok) return b;
+            if (b.len > 1 and b.tokens[0] == first_tok) {
+                if (best_branch == null or b.score > best_branch.?.score) best_branch = b;
+            }
         }
-        return null;
+        return best_branch;
     }
 };
 
@@ -383,18 +406,18 @@ pub const PromptLookup = struct {
         if (history.len < 2 or max_k == 0) return;
 
         // 1. Try 4-gram match across all historical occurrences
-        if (history.len >= 8) {
+        if (history.len >= 5) {
             const target = history[history.len - 4 ..][0..4];
             const search_len = history.len - 4;
-            var idx: usize = search_len - 4 + 1;
+            var idx: usize = search_len;
             var matches: usize = 0;
             while (idx > 0 and matches < 8) {
                 idx -= 1;
                 if (std.mem.eql(u32, history[idx .. idx + 4], target)) {
-                    matches += 1;
                     const start = idx + 4;
-                    const avail = @min(max_k, search_len - start);
+                    const avail = @min(max_k, history.len - start);
                     if (avail > 0) {
+                        matches += 1;
                         const recency: u32 = @intCast(@min(20, (idx * 20) / (search_len + 1)));
                         addOrUpdateBranch(tree, history[start .. start + avail], 100, recency);
                     }
@@ -403,18 +426,18 @@ pub const PromptLookup = struct {
         }
 
         // 2. Try 3-gram match if fewer than 2 distinct candidate branches found
-        if (tree.count < 2 and history.len >= 6) {
+        if (tree.count < 2 and history.len >= 4) {
             const target = history[history.len - 3 ..][0..3];
             const search_len = history.len - 3;
-            var idx: usize = search_len - 3 + 1;
+            var idx: usize = search_len;
             var matches: usize = 0;
             while (idx > 0 and matches < 8) {
                 idx -= 1;
                 if (std.mem.eql(u32, history[idx .. idx + 3], target)) {
-                    matches += 1;
                     const start = idx + 3;
-                    const avail = @min(max_k, search_len - start);
+                    const avail = @min(max_k, history.len - start);
                     if (avail > 0) {
+                        matches += 1;
                         const recency: u32 = @intCast(@min(20, (idx * 20) / (search_len + 1)));
                         addOrUpdateBranch(tree, history[start .. start + avail], 60, recency);
                     }
@@ -423,18 +446,18 @@ pub const PromptLookup = struct {
         }
 
         // 3. Try 2-gram match (draft at most 2 tokens)
-        if (tree.count < 2 and history.len >= 4) {
+        if (tree.count < 2 and history.len >= 3) {
             const target = history[history.len - 2 ..][0..2];
             const search_len = history.len - 2;
-            var idx: usize = search_len - 2 + 1;
+            var idx: usize = search_len;
             var matches: usize = 0;
             while (idx > 0 and matches < 8) {
                 idx -= 1;
                 if (std.mem.eql(u32, history[idx .. idx + 2], target)) {
-                    matches += 1;
                     const start = idx + 2;
-                    const avail = @min(@min(max_k, 2), search_len - start);
+                    const avail = @min(@min(max_k, 2), history.len - start);
                     if (avail > 0) {
+                        matches += 1;
                         const recency: u32 = @intCast(@min(20, (idx * 20) / (search_len + 1)));
                         addOrUpdateBranch(tree, history[start .. start + avail], 30, recency);
                     }
@@ -450,10 +473,10 @@ pub const PromptLookup = struct {
             var matches: usize = 0;
             while (idx > 0 and matches < 8) {
                 idx -= 1;
-                if (history[idx] == last_tok and idx + 1 < search_len) {
-                    matches += 1;
-                    const avail = @min(@min(max_k, 2), search_len - (idx + 1));
+                if (history[idx] == last_tok and idx + 1 < history.len) {
+                    const avail = @min(@min(max_k, 2), history.len - (idx + 1));
                     if (avail > 0) {
+                        matches += 1;
                         const recency: u32 = @intCast(@min(20, (idx * 20) / (search_len + 1)));
                         addOrUpdateBranch(tree, history[idx + 1 .. idx + 1 + avail], 10, recency);
                     }
@@ -531,45 +554,52 @@ pub const SampleResult = struct {
 
 pub fn argmaxWithMargin(x: []const f32) SampleResult {
     if (x.len == 0) return .{ .tok = 0, .margin = 0 };
-    if (x.len == 1) return .{ .tok = 0, .margin = 10.0 };
+    if (x.len == 1) {
+        return .{ .tok = 0, .margin = if (std.math.isFinite(x[0])) 10.0 else 0.0 };
+    }
     if (x.len < 16) {
-        var best: usize = 0;
-        var second: usize = 1;
-        if (x[1] > x[0]) {
-            best = 1;
-            second = 0;
-        }
-        for (x[2..], 2..) |v, i| {
-            if (v > x[best]) {
-                second = best;
-                best = i;
-            } else if (v > x[second]) {
-                second = i;
+        var best_val: f32 = -std.math.inf(f32);
+        var second_val: f32 = -std.math.inf(f32);
+        var best_idx: usize = 0;
+        for (x, 0..) |v, i| {
+            if (v > best_val) {
+                second_val = best_val;
+                best_val = v;
+                best_idx = i;
+            } else if (v > second_val) {
+                second_val = v;
             }
         }
-        return .{ .tok = @intCast(best), .margin = x[best] - x[second] };
+        const margin: f32 = if (!std.math.isFinite(best_val)) 0.0 else if (second_val > -std.math.inf(f32)) best_val - second_val else 10.0;
+        return .{ .tok = @intCast(best_idx), .margin = margin };
     }
 
-    var max0: V8f = x[0..8].*;
-    var max1: V8f = x[8..16].*;
+    var max0: V8f = @splat(-std.math.inf(f32));
+    var max1: V8f = @splat(-std.math.inf(f32));
+    var sec0: V8f = @splat(-std.math.inf(f32));
+    var sec1: V8f = @splat(-std.math.inf(f32));
     var idx0: V8u = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
     var idx1: V8u = .{ 8, 9, 10, 11, 12, 13, 14, 15 };
     var cur_idx0: V8u = idx0;
     var cur_idx1: V8u = idx1;
     const step: V8u = @splat(16);
 
-    var i: usize = 16;
+    var i: usize = 0;
     while (i + 16 <= x.len) : (i += 16) {
-        cur_idx0 +%= step;
-        cur_idx1 +%= step;
         const v0: V8f = x[i..][0..8].*;
         const v1: V8f = x[i + 8 ..][0..8].*;
         const m0 = v0 > max0;
         const m1 = v1 > max1;
+        const s0 = v0 > sec0;
+        const s1 = v1 > sec1;
+        sec0 = @select(f32, m0, max0, @select(f32, s0, v0, sec0));
+        sec1 = @select(f32, m1, max1, @select(f32, s1, v1, sec1));
         max0 = @select(f32, m0, v0, max0);
         idx0 = @select(u32, m0, cur_idx0, idx0);
         max1 = @select(f32, m1, v1, max1);
         idx1 = @select(u32, m1, cur_idx1, idx1);
+        cur_idx0 +%= step;
+        cur_idx1 +%= step;
     }
 
     var best_val: f32 = -std.math.inf(f32);
@@ -585,6 +615,8 @@ pub fn argmaxWithMargin(x: []const f32) SampleResult {
         } else if (v0 > second_val) {
             second_val = v0;
         }
+        if (sec0[j] > second_val) second_val = sec0[j];
+
         const v1 = max1[j];
         if (v1 > best_val) {
             second_val = best_val;
@@ -593,6 +625,7 @@ pub fn argmaxWithMargin(x: []const f32) SampleResult {
         } else if (v1 > second_val) {
             second_val = v1;
         }
+        if (sec1[j] > second_val) second_val = sec1[j];
     }
 
     while (i < x.len) : (i += 1) {
@@ -605,7 +638,7 @@ pub fn argmaxWithMargin(x: []const f32) SampleResult {
         }
     }
 
-    const margin = if (second_val > -std.math.inf(f32)) best_val - second_val else 10.0;
+    const margin: f32 = if (!std.math.isFinite(best_val)) 0.0 else if (second_val > -std.math.inf(f32)) best_val - second_val else 10.0;
     return .{ .tok = best_idx, .margin = margin };
 }
 
@@ -745,4 +778,88 @@ test "XTC sampler excludes top choice when viable alternatives exist" {
         const tok = smp.sample(&copy);
         try std.testing.expectEqual(@as(u32, 0), tok);
     }
+}
+
+test "sampler handles NaN, all -inf, -inf masking with XTC=0, and SIMD same-lane top2 margin" {
+    const gpa = std.testing.allocator;
+    const neg_inf = -std.math.inf(f32);
+    const nan = std.math.nan(f32);
+
+    // 1. argmaxWithMargin: same-lane top-2 (idx 3 and idx 19) + NaN in lane 0
+    var vec: [32]f32 = @splat(-50.0);
+    vec[0] = nan;
+    vec[3] = 10.0;
+    vec[19] = 9.75;
+    vec[24] = 5.0;
+    const res = argmaxWithMargin(&vec);
+    try std.testing.expectEqual(@as(u32, 3), res.tok);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), res.margin, 1e-6);
+
+    // 2. all -inf returns finite margin 0.0
+    var all_inf: [20]f32 = @splat(neg_inf);
+    const res_inf = argmaxWithMargin(&all_inf);
+    try std.testing.expectEqual(@as(f32, 0.0), res_inf.margin);
+
+    // 3. sampleWithMargin skips NaN (top_k < len and top_k == 0) and handles all -inf
+    var smp = try Sampler.init(gpa, 16, .{
+        .temp = 1.0,
+        .top_k = 4,
+        .top_p = 1.0,
+        .min_p = 0.0,
+        .xtc_probability = 1.0,
+        .xtc_threshold = 0.0, // must NOT allow selecting -inf tokens
+        .xtc_min_keep = 1,
+    });
+    defer smp.deinit(gpa);
+
+    const logits = [_]f32{ nan, 2.0, neg_inf, neg_inf, 1.5, neg_inf, neg_inf, neg_inf };
+    for (0..20) |_| {
+        var copy = logits;
+        const tok = smp.sample(&copy);
+        try std.testing.expect(tok == 1 or tok == 4);
+    }
+
+    smp.p.top_k = 0; // full sort branch
+    for (0..20) |_| {
+        var copy = logits;
+        const tok = smp.sample(&copy);
+        try std.testing.expect(tok == 1 or tok == 4);
+    }
+
+    var inf_logits = [_]f32{ neg_inf, neg_inf, neg_inf, neg_inf };
+    const sr_inf = smp.sampleWithMargin(&inf_logits);
+    try std.testing.expectEqual(@as(f32, 0.0), sr_inf.margin);
+
+    // 4. applyDry with dry_allowed_length=0 and large multiplier stays finite; applyPenalty guards 0 & OOB
+    smp.p.dry_multiplier = 3.0;
+    smp.p.dry_base = 2.0;
+    smp.p.dry_allowed_length = 0;
+    smp.p.dry_range = 1024;
+    smp.p.repeat_penalty = 0.0;
+    for (0..100) |step_i| smp.accept(@intCast(step_i % 2));
+    smp.accept(999); // OOB recent token
+    var dry_logits = [_]f32{ 1.0, 2.0, 3.0, neg_inf };
+    smp.applyPenalty(&dry_logits);
+    smp.applyDry(&dry_logits);
+    try std.testing.expect(std.math.isFinite(dry_logits[0]));
+    try std.testing.expect(std.math.isFinite(dry_logits[1]));
+    try std.testing.expectEqual(neg_inf, dry_logits[3]);
+}
+
+test "CandidateTree.findAlternative picks highest score and PromptLookup finds periodic repeats" {
+    var tree = CandidateTree.init();
+    tree.branches[0] = .{ .tokens = .{ 8, 9, 0, 0, 0, 0, 0, 0 }, .len = 2, .freq = 1, .score = 35 };
+    tree.branches[1] = .{ .tokens = .{ 8, 10, 11, 0, 0, 0, 0, 0 }, .len = 3, .freq = 3, .score = 120 };
+    tree.count = 2;
+
+    const alt = tree.findAlternative(8).?;
+    try std.testing.expectEqual(@as(u32, 120), alt.score);
+    try std.testing.expectEqual(@as(u32, 10), alt.tokens[1]);
+
+    // Periodic 2-token repeat [1, 2, 1, 2, 1, 2]
+    const periodic = [_]u32{ 1, 2, 1, 2, 1, 2 };
+    var draft: [2]u32 = undefined;
+    const n = PromptLookup.find(&periodic, 2, &draft);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, &draft);
 }

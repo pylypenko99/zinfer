@@ -1,4 +1,5 @@
 test {
+    _ = @import("gguf.zig");
     _ = @import("quant.zig");
     _ = @import("repack.zig");
     _ = @import("rope.zig");
@@ -10,4 +11,7 @@ test {
     _ = @import("gen.zig");
     _ = @import("grammar.zig");
     _ = @import("pool.zig");
+    _ = @import("chat.zig");
+    _ = @import("platform.zig");
+    _ = @import("server.zig");
 }

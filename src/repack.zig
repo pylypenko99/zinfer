@@ -8,7 +8,12 @@
 //! small-range formats accumulate several groups in i16 before widening.
 //! The quantized bits are preserved exactly; only their order changes.
 const std = @import("std");
+const builtin = @import("builtin");
 const quant = @import("quant.zig");
+
+comptime {
+    if (builtin.cpu.arch.endian() != .little) @compileError("repack requires little-endian target");
+}
 const GgmlType = @import("gguf.zig").GgmlType;
 const Q8K = quant.Q8K;
 const Q8B = quant.Q8B;
@@ -895,6 +900,8 @@ pub fn coarseGroupBytes(cols: usize) usize {
 /// Quantize 8 rows of equal length (a multiple of 32) into the coarse layout.
 pub fn packCoarse(rows: [8][]const f32, dst: [*]u8) void {
     const cols = rows[0].len;
+    std.debug.assert(cols > 0 and cols % 32 == 0);
+    for (rows) |row| std.debug.assert(row.len == cols);
     const codes = dst[0 .. cols / 32 * 64];
     @memset(codes, 0);
     var scales: [8]f32 = undefined;
@@ -913,7 +920,7 @@ pub fn packCoarse(rows: [8][]const f32, dst: [*]u8) void {
             const e = d % 16;
             codes[d / 32 * 64 + (d % 32) / 16 * 32 + r * 4 + e % 4] |= u << @as(u3, @intCast(2 * (e / 4)));
         }
-        scales[r] = @floatCast(wc / cc);
+        scales[r] = if (cc > 0) @floatCast(wc / cc) else 0;
     }
     @memcpy(dst[codes.len..][0..32], std.mem.asBytes(&scales));
 }

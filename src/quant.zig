@@ -9,17 +9,24 @@ const builtin = @import("builtin");
 const GgmlType = @import("gguf.zig").GgmlType;
 
 pub const has_avx2 = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
-pub const has_vnni = has_avx2 and std.Target.x86.featureSetHas(builtin.cpu.features, .avxvnni);
+pub const has_vnni = has_avx2 and
+    builtin.os.tag != .windows and
+    builtin.zig_backend == .stage2_llvm and
+    (std.Target.x86.featureSetHas(builtin.cpu.features, .avxvnni) or
+        (std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vnni) and
+            std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vl)));
 /// 32 vector registers (EVEX ymm16-31): room for wider token groups.
 pub const has_avx512vl = has_avx2 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vl);
 
 // LLVM lowers the portable vector expressions below to vpmaddubsw / vpmaddwd on AVX2.
-extern fn @"llvm.x86.avx512.vpdpbusd.256"(V8i32, V32i8, V32i8) V8i32;
 
 /// VNNI dot-product step: acc += unsigned bytes of `u` x signed bytes of `s`,
 /// four bytes per i32 lane (vpdpbusd). Bit-exact versus maddubs+maddwd(ones16).
 inline fn dpbusd(acc: V8i32, u: V32u8, s: V32i8) V8i32 {
-    return @"llvm.x86.avx512.vpdpbusd.256"(acc, @bitCast(u), s);
+    const intr = struct {
+        extern fn @"llvm.x86.avx512.vpdpbusd.256"(V8i32, V32i8, V32i8) V8i32;
+    };
+    return intr.@"llvm.x86.avx512.vpdpbusd.256"(acc, @bitCast(u), s);
 }
 
 pub const BlockQ4_0 = extern struct { d: f16, qs: [16]u8 };
@@ -149,6 +156,12 @@ pub inline fn scalesK4(s: *const [12]u8) [16]u8 {
 // ---------------------------------------------------------------------------
 // Activation quantization
 
+inline fn safeQuant8(v: V8f, id: V8f) V8i32 {
+    const clean = @select(f32, v == v, v, @as(V8f, @splat(0)));
+    const scaled = @min(@max(clean * id, @as(V8f, @splat(-127.0))), @as(V8f, @splat(127.0)));
+    return @intFromFloat(@round(scaled));
+}
+
 pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
     std.debug.assert(x.len == out.len * 256);
     for (out, 0..) |*b, i| {
@@ -165,17 +178,18 @@ pub fn quantizeQ8K(x: []const f32, out: []Q8K) void {
         }
         const amax = @max(@max(amax0, amax1), @max(amax2, amax3));
         const m = @reduce(.Max, amax);
-        if (m == 0) {
+        const inv = 127.0 / m;
+        if (!(m > 0.0) or !std.math.isFinite(m) or !std.math.isFinite(inv)) {
             b.* = std.mem.zeroes(Q8K);
             continue;
         }
-        const id: V8f = @splat(127.0 / m);
+        const id: V8f = @splat(inv);
         b.d = m / 127.0;
         inline for (0..16) |j| {
             const v0: V8f = xs[j * 16 ..][0..8].*;
             const v1: V8f = xs[j * 16 + 8 ..][0..8].*;
-            const q0: V8i32 = @intFromFloat(@round(v0 * id));
-            const q1: V8i32 = @intFromFloat(@round(v1 * id));
+            const q0 = safeQuant8(v0, id);
+            const q1 = safeQuant8(v1, id);
             b.qs[j * 16 ..][0..8].* = @as(@Vector(8, i8), @intCast(q0));
             b.qs[j * 16 + 8 ..][0..8].* = @as(@Vector(8, i8), @intCast(q1));
             b.bsums[j] = @intCast(@reduce(.Add, q0 + q1));
@@ -191,15 +205,16 @@ pub fn quantizeQ8B(x: []const f32, out: []Q8B) void {
         var amax: V8f = @splat(0);
         inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
         const m = @reduce(.Max, amax);
-        if (m == 0) {
+        const inv = 127.0 / m;
+        if (!(m > 0.0) or !std.math.isFinite(m) or !std.math.isFinite(inv)) {
             b.* = std.mem.zeroes(Q8B);
             continue;
         }
-        const id: V8f = @splat(127.0 / m);
+        const id: V8f = @splat(inv);
         b.d = m / 127.0;
         var sum: V8i32 = @splat(0);
         inline for (0..4) |j| {
-            const q: V8i32 = @intFromFloat(@round(@as(V8f, xs[j * 8 ..][0..8].*) * id));
+            const q = safeQuant8(@as(V8f, xs[j * 8 ..][0..8].*), id);
             sum += q;
             b.qs[j * 8 ..][0..8].* = @as(@Vector(8, i8), @intCast(q));
         }
@@ -697,4 +712,24 @@ test "Q8K quantization round-trips within half a step" {
     var s: i32 = 0;
     for (q[1].qs[16..32]) |v| s += v;
     try std.testing.expectEqual(s, q[1].bsums[1]);
+}
+
+test "quantizeQ8K and quantizeQ8B handle subnormal, zero, NaN, and Inf safely" {
+    const cases = [_]f32{ 0.0, 1e-40, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for (cases) |val| {
+        var xk: [256]f32 = @splat(0.0);
+        xk[0] = val;
+        if (std.math.isNan(val)) xk[1] = 1.0; // ensure NaN alongside finite nonzero
+        var qk: [1]Q8K = undefined;
+        quantizeQ8K(&xk, &qk);
+        try std.testing.expect(std.math.isFinite(qk[0].d));
+
+        var xb: [32]f32 = @splat(0.0);
+        xb[0] = val;
+        if (std.math.isNan(val)) xb[1] = 1.0;
+        var qb: [1]Q8B = undefined;
+        quantizeQ8B(&xb, &qb);
+        try std.testing.expect(std.math.isFinite(qb[0].d));
+        try std.testing.expect(std.math.isFinite(qb[0].s));
+    }
 }

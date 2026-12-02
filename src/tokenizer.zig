@@ -61,17 +61,21 @@ pub const Tokenizer = struct {
         const tok_arr = f.getArray("tokenizer.ggml.tokens") orelse return error.MissingTokenizer;
         const n = tok_arr.len;
         if (n > std.math.maxInt(u32)) return error.VocabTooLarge;
+        var self_ready = false;
         const vocab = try gpa.alloc([]const u8, n);
-        errdefer gpa.free(vocab);
-        var it = tok_arr.strings();
-        for (vocab) |*v| v.* = it.next();
+        errdefer if (!self_ready) gpa.free(vocab);
+        var it = tok_arr.strings() orelse return error.InvalidTokenizer;
+        for (vocab) |*v| v.* = it.next() orelse return error.InvalidTokenizer;
 
         const types = try gpa.alloc(TokType, n);
-        errdefer gpa.free(types);
+        errdefer if (!self_ready) gpa.free(types);
         @memset(types, .normal);
         if (f.getArray("tokenizer.ggml.token_type")) |ta| {
             if (ta.elem != .i32) return error.InvalidTokenizer;
-            for (types[0..@min(n, ta.len)], 0..) |*t, i| t.* = @fromBackingInt(@intCast(@as(u8, @intCast(ta.item(i32, i)))));
+            for (types[0..@min(n, ta.len)], 0..) |*t, i| {
+                const raw_t = std.math.cast(u8, ta.item(i32, i)) orelse return error.InvalidTokenizer;
+                t.* = @fromBackingInt(raw_t);
+            }
         }
 
         var self: Tokenizer = .{
@@ -84,6 +88,7 @@ pub const Tokenizer = struct {
             .specials = &.{},
             .eog = &.{},
         };
+        self_ready = true;
         errdefer self.deinit(gpa);
 
         try self.map.ensureTotalCapacity(gpa, @intCast(n));
@@ -96,6 +101,7 @@ pub const Tokenizer = struct {
 
         if (kind == .spm) {
             const sa = f.getArray("tokenizer.ggml.scores") orelse return error.MissingTokenizer;
+            if (sa.elem != .f32 or sa.len < n) return error.InvalidTokenizer;
             self.scores = try gpa.alloc(f32, n);
             for (self.scores, 0..) |*s, k| s.* = sa.f32At(k);
             for (0..256) |b| {
@@ -111,12 +117,13 @@ pub const Tokenizer = struct {
                 self.byte_tok[b] = self.map.get(s);
             }
             const ma = f.getArray("tokenizer.ggml.merges") orelse return error.MissingTokenizer;
+            if (ma.len > std.math.maxInt(u32)) return error.InvalidTokenizer;
             try self.merges.ensureTotalCapacity(gpa, @intCast(ma.len));
-            var mit = ma.strings();
+            var mit = ma.strings() orelse return error.InvalidTokenizer;
             var cat: std.ArrayList(u8) = .empty;
             defer cat.deinit(gpa);
             for (0..ma.len) |rank| {
-                const m = mit.next();
+                const m = mit.next() orelse return error.InvalidTokenizer;
                 const sp = std.mem.indexOfScalarPos(u8, m, 1, ' ') orelse continue;
                 const a = self.map.get(m[0..sp]) orelse continue;
                 const b = self.map.get(m[sp + 1 ..]) orelse continue;
@@ -143,12 +150,13 @@ pub const Tokenizer = struct {
                 self.byte_tok[b] = self.map.get(buf[0..len]);
             }
             const ma = f.getArray("tokenizer.ggml.merges") orelse return error.MissingTokenizer;
+            if (ma.len > std.math.maxInt(u32)) return error.InvalidTokenizer;
             try self.merges.ensureTotalCapacity(gpa, @intCast(ma.len));
-            var mit = ma.strings();
+            var mit = ma.strings() orelse return error.InvalidTokenizer;
             var cat: std.ArrayList(u8) = .empty;
             defer cat.deinit(gpa);
             for (0..ma.len) |rank| {
-                const m = mit.next();
+                const m = mit.next() orelse return error.InvalidTokenizer;
                 const sp = std.mem.indexOfScalarPos(u8, m, 1, ' ') orelse continue;
                 const a = self.map.get(m[0..sp]) orelse continue;
                 const b = self.map.get(m[sp + 1 ..]) orelse continue;
@@ -161,8 +169,16 @@ pub const Tokenizer = struct {
             }
         }
 
-        self.bos = if (f.getUint("tokenizer.ggml.bos_token_id")) |v| @intCast(v) else null;
-        self.eos = if (f.getUint("tokenizer.ggml.eos_token_id")) |v| @intCast(v) else null;
+        self.bos = if (f.getUint("tokenizer.ggml.bos_token_id")) |v| blk: {
+            const id = std.math.cast(u32, v) orelse return error.InvalidTokenizer;
+            if (id >= n) return error.InvalidTokenizer;
+            break :blk id;
+        } else null;
+        self.eos = if (f.getUint("tokenizer.ggml.eos_token_id")) |v| blk: {
+            const id = std.math.cast(u32, v) orelse return error.InvalidTokenizer;
+            if (id >= n) return error.InvalidTokenizer;
+            break :blk id;
+        } else null;
         self.add_bos = f.getBool("tokenizer.ggml.add_bos_token") orelse (kind == .spm or is_gemma4);
 
         try self.buildPieces(gpa);
@@ -217,16 +233,19 @@ pub const Tokenizer = struct {
                         }
                     }
                 } else {
-                    var view = std.unicode.Utf8View.initUnchecked(s);
-                    var cit = view.iterator();
-                    while (cit.nextCodepoint()) |cp| {
-                        if (cp < cp_to_byte.len and cp_to_byte[cp] >= 0) {
-                            try buf.append(gpa, @intCast(cp_to_byte[cp]));
-                        } else {
-                            var tmp: [4]u8 = undefined;
-                            const l = std.unicode.utf8Encode(cp, &tmp) catch 0;
-                            try buf.appendSlice(gpa, tmp[0..l]);
+                    if (std.unicode.Utf8View.init(s)) |view| {
+                        var cit = view.iterator();
+                        while (cit.nextCodepoint()) |cp| {
+                            if (cp < cp_to_byte.len and cp_to_byte[cp] >= 0) {
+                                try buf.append(gpa, @intCast(cp_to_byte[cp]));
+                            } else {
+                                var tmp: [4]u8 = undefined;
+                                const l = std.unicode.utf8Encode(cp, &tmp) catch 0;
+                                try buf.appendSlice(gpa, tmp[0..l]);
+                            }
                         }
+                    } else |_| {
+                        try buf.appendSlice(gpa, s);
                     }
                 },
             }
@@ -258,7 +277,11 @@ pub const Tokenizer = struct {
         errdefer list.deinit(gpa);
         if (self.eos) |e| try list.append(gpa, e);
         for ([_][]const u8{ "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id" }) |k| {
-            if (f.getUint(k)) |v| try list.append(gpa, @intCast(v));
+            if (f.getUint(k)) |v| {
+                const id = std.math.cast(u32, v) orelse return error.InvalidTokenizer;
+                if (id >= self.vocab.len) return error.InvalidTokenizer;
+                if (std.mem.indexOfScalar(u32, list.items, id) == null) try list.append(gpa, id);
+            }
         }
         for ([_][]const u8{ "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>", "<end_of_turn>", "<turn|>", "<|tool_response>" }) |s| {
             if (self.map.get(s)) |id| if (isSpecial(self.types[id]) and std.mem.indexOfScalar(u32, list.items, id) == null)
@@ -407,12 +430,16 @@ pub const Tokenizer = struct {
         right: u32,
     };
 
+    fn bpeHeapLess(a: BpeHeapItem, b: BpeHeapItem) bool {
+        return a.rank < b.rank or (a.rank == b.rank and a.left < b.left);
+    }
+
     fn heapPush(heap: *std.ArrayList(BpeHeapItem), item: BpeHeapItem, gpa: Allocator) !void {
         try heap.append(gpa, item);
         var i = heap.items.len - 1;
         while (i > 0) {
             const parent = (i - 1) / 2;
-            if (heap.items[i].rank < heap.items[parent].rank) {
+            if (bpeHeapLess(heap.items[i], heap.items[parent])) {
                 std.mem.swap(BpeHeapItem, &heap.items[i], &heap.items[parent]);
                 i = parent;
             } else break;
@@ -430,8 +457,8 @@ pub const Tokenizer = struct {
                 var smallest = i;
                 const left = 2 * i + 1;
                 const right = 2 * i + 2;
-                if (left < heap.items.len and heap.items[left].rank < heap.items[smallest].rank) smallest = left;
-                if (right < heap.items.len and heap.items[right].rank < heap.items[smallest].rank) smallest = right;
+                if (left < heap.items.len and bpeHeapLess(heap.items[left], heap.items[smallest])) smallest = left;
+                if (right < heap.items.len and bpeHeapLess(heap.items[right], heap.items[smallest])) smallest = right;
                 if (smallest != i) {
                     std.mem.swap(BpeHeapItem, &heap.items[i], &heap.items[smallest]);
                     i = smallest;
@@ -931,4 +958,30 @@ test "BPE priority queue matches linear merge on long token sequences" {
     try std.testing.expectEqual(@as(u32, 14), syms_pq.items[0]);
     try std.testing.expectEqual(@as(u32, 14), syms_pq.items[1]);
     try std.testing.expectEqual(@as(u32, 14), syms_pq.items[2]);
+}
+
+test "BPE priority queue breaks equal-rank ties strictly left-to-right" {
+    const gpa = std.testing.allocator;
+
+    var tok: Tokenizer = undefined;
+    tok.merges = .empty;
+    defer tok.merges.deinit(gpa);
+
+    // B=2, A=1, C=3: (A,A)->AA(10) rank 0, (B,AA)->BAA(11) rank 1, (AA,C)->AAC(12) rank 2.
+    // Canonical left-to-right on [B, A, A, A, C] merges leftmost (A,A) first -> [BAA, A, C].
+    try tok.merges.put(gpa, Tokenizer.pairKey(1, 1), .{ .rank = 0, .id = 10 });
+    try tok.merges.put(gpa, Tokenizer.pairKey(2, 10), .{ .rank = 1, .id = 11 });
+    try tok.merges.put(gpa, Tokenizer.pairKey(10, 3), .{ .rank = 2, .id = 12 });
+
+    var syms: std.ArrayList(u32) = .empty;
+    defer syms.deinit(gpa);
+    try syms.appendSlice(gpa, &.{ 2, 1, 1, 1, 3 });
+    for (0..15) |_| try syms.append(gpa, 99); // > 16 tokens triggers min-heap
+
+    try tok.bpeMerge(gpa, &syms);
+
+    try std.testing.expectEqual(@as(usize, 18), syms.items.len);
+    try std.testing.expectEqual(@as(u32, 11), syms.items[0]); // BAA
+    try std.testing.expectEqual(@as(u32, 1), syms.items[1]); // A
+    try std.testing.expectEqual(@as(u32, 3), syms.items[2]); // C
 }

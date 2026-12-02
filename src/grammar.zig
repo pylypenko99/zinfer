@@ -122,12 +122,18 @@ pub const JsonValidator = struct {
             },
             .hex3 => {
                 if (isHex(b)) {
+                    self.escape_state = .hex4;
+                    return true;
+                }
+                return false;
+            },
+            .hex4 => {
+                if (isHex(b)) {
                     self.escape_state = .none;
                     return true;
                 }
                 return false;
             },
-            .hex4 => unreachable,
         }
     }
 
@@ -435,10 +441,11 @@ pub const JsonValidator = struct {
 
     /// Consumes piece in place. Returns true if valid.
     pub fn consume(self: *JsonValidator, piece: []const u8) bool {
-        for (piece) |b| {
-            if (!self.stepByte(b)) return false;
+        if (self.tryConsume(piece)) |next| {
+            self.* = next;
+            return true;
         }
-        return true;
+        return false;
     }
 
     /// Masks invalid token logits with -infinity.
@@ -448,6 +455,11 @@ pub const JsonValidator = struct {
         const is_fin = self.isFinished();
 
         for (logits, 0..) |*l, id_usize| {
+            if (l.* == neg_inf) continue;
+            if (id_usize >= tok.vocab.len) {
+                l.* = neg_inf;
+                continue;
+            }
             const id: u32 = @intCast(id_usize);
             if (is_fin) {
                 if (eos_id != null and id == eos_id.?) continue;
@@ -471,7 +483,10 @@ pub const JsonValidator = struct {
             }
 
             const piece = tok.piece(id);
-            if (piece.len == 0) continue;
+            if (piece.len == 0) {
+                l.* = neg_inf;
+                continue;
+            }
             if (self.tryConsume(piece) == null) {
                 l.* = neg_inf;
             }
@@ -510,4 +525,45 @@ test "JsonValidator valid and invalid sequences" {
     var jv_valid_esc = JsonValidator.initObjectOnly();
     try std.testing.expect(jv_valid_esc.consume("{\"text\": \"hello\\nworld\\u12af\\\"\"}"));
     try std.testing.expect(jv_valid_esc.isFinished());
+
+    // 5. Reject 3-digit / malformed \uXXXX escapes
+    var jv_short_u = JsonValidator.initObjectOnly();
+    try std.testing.expect(!jv_short_u.consume("{\"a\":\"\\u123\"}"));
+    var jv_bad_u = JsonValidator.initObjectOnly();
+    try std.testing.expect(!jv_bad_u.consume("{\"a\":\"\\u123z\"}"));
+
+    // 6. Failed consume() must not mutate validator state
+    var jv_atomic = JsonValidator.initObjectOnly();
+    try std.testing.expect(jv_atomic.consume("{\"n\":"));
+    try std.testing.expect(!jv_atomic.consume("123x"));
+    try std.testing.expect(jv_atomic.consume("123}"));
+    try std.testing.expect(jv_atomic.isFinished());
+}
+
+test "JsonValidator.applyMask masks empty tokens and padded vocab ids safely" {
+    var vocab_arr = [_][]const u8{ "", "{", "<|eos|>" };
+    var piece_off = [_]u32{ 0, 0, 1, 1 };
+    var piece_buf = [_]u8{'{'};
+    var eog_arr = [_]u32{2};
+    const tok: Tokenizer = .{
+        .kind = .bpe,
+        .vocab = &vocab_arr,
+        .types = &.{},
+        .piece_off = &piece_off,
+        .piece_buf = &piece_buf,
+        .specials = &.{},
+        .eog = &eog_arr,
+    };
+
+    const jv = JsonValidator.initObjectOnly();
+    const neg_inf = -std.math.inf(f32);
+    // logits.len (5) > tok.vocab.len (3) simulates padded embedding/lm_head vocab
+    var logits = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0 };
+    jv.applyMask(&logits, &tok, 2);
+
+    try std.testing.expectEqual(neg_inf, logits[0]); // empty/control token must be masked
+    try std.testing.expectEqual(@as(f32, 2.0), logits[1]); // '{' is valid
+    try std.testing.expectEqual(neg_inf, logits[2]); // EOG masked before finish
+    try std.testing.expectEqual(neg_inf, logits[3]); // padded vocab OOB id masked
+    try std.testing.expectEqual(neg_inf, logits[4]); // padded vocab OOB id masked
 }

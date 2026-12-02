@@ -18,37 +18,40 @@ jobs:
 
       - name: Install Zig 0.17.1
         run: |
-          curl -sSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
           tar -xf /tmp/zig.tar.xz -C /tmp
           echo "/tmp/zig-x86_64-linux-0.17.1" >> $GITHUB_PATH
 
       - name: Verify Zig version
         run: zig version
 
+      - name: Run Test Suite
+        run: zig build test
+
       - name: Build AVX2 binary (x86_64-v3)
         run: |
-          zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+          zig build -Doptimize=fast -Dcpu=x86_64_v3
           mkdir -p release-assets
           cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx2
 
       - name: Build AVX-512 binary (x86_64-v4)
         run: |
-          zig build -Doptimize=ReleaseFast -Dcpu=x86_64_v4
+          zig build -Doptimize=fast -Dcpu=x86_64_v4
           cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx512
 
-      - name: Build Native binary
+      - name: Build Portable Baseline binary (x86_64-baseline)
         run: |
-          zig build -Doptimize=ReleaseFast -Dcpu=native
-          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-native
+          zig build -Doptimize=fast -Dcpu=baseline
+          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-baseline
 
       - name: Build Windows AVX2 binary
         run: |
-          zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
           cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx2.exe
 
       - name: Build Windows AVX-512 binary
         run: |
-          zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast -Dcpu=x86_64_v4
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4
           cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx512.exe
 
       - name: Generate SHA256 Checksums

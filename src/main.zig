@@ -209,7 +209,9 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             a.json = true;
         } else if (r.is(&.{"--port"})) {
             a.server = true;
-            a.port = std.math.cast(u16, r.uint()) orelse fail("port out of range (1-65535)", .{});
+            const p = std.math.cast(u16, r.uint()) orelse fail("port out of range (1-65535)", .{});
+            if (p == 0) fail("port out of range (1-65535)", .{});
+            a.port = p;
         } else if (r.is(&.{"--no-prune"})) {
             a.load.prune_vocab = false;
         } else if (r.is(&.{"--no-repack"})) {
@@ -254,7 +256,7 @@ fn samplingParams(cli: SamplingArgs, f: *const gguf.File, default_seed: u64) sam
             return if (file.getFloat(k)) |v| @floatCast(v) else null;
         }
         fn uint(file: *const gguf.File, k: []const u8) ?usize {
-            return if (file.getUint(k)) |v| @intCast(v) else null;
+            return if (file.getUint(k)) |v| std.math.cast(usize, v) else null;
         }
     };
     const d: sampler_mod.Params = .{};
@@ -321,7 +323,7 @@ pub fn main(init: std.process.Init) !void {
     var tok = Tokenizer.init(gpa, &model.file) catch |e| fail("failed to load tokenizer: {s}", .{@errorName(e)});
     defer tok.deinit(gpa);
     const c = &model.cfg;
-    const bench_need = if (args.bench) |b| b[0] + b[1] else 0;
+    const bench_need = if (args.bench) |b| std.math.add(usize, b[0], b[1]) catch fail("--bench sizes overflow", .{}) else 0;
     const default_ctx = @max(bench_need, 4096);
     const ctx = if (args.ctx > 0) args.ctx else @min(default_ctx, c.ctx_train);
 
@@ -439,6 +441,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (@hasDecl(std.posix, "sigaction") and @hasDecl(std.posix, "SIG")) {
             var act: std.posix.Sigaction = std.mem.zeroes(std.posix.Sigaction);
             act.handler = .{ .handler = sigHandler };
+            if (@hasDecl(std.posix, "SA") and @hasDecl(std.posix.SA, "RESTART")) act.flags = std.posix.SA.RESTART;
             std.posix.sigaction(std.posix.SIG.INT, &act, null);
         }
         const tpl: chat_mod.Template = .detect(&tok);
@@ -476,7 +479,14 @@ pub fn main(init: std.process.Init) !void {
         , .{ @tagName(tpl), @tagName(st.cache_type), pool.nth, if (cur_n_predict == 0) "unlimited" else "custom" });
         while (true) {
             std.debug.print("\n\x1b[1;32mUser>\x1b[0m ", .{});
-            const line = (stdin.interface.takeDelimiter('\n') catch null) orelse break;
+            const line = (stdin.interface.takeDelimiter('\n') catch |e| switch (e) {
+                error.StreamTooLong => {
+                    std.debug.print("input line too long (max {d} bytes)\n", .{in_buf.len});
+                    _ = stdin.interface.discardDelimiterInclusive('\n') catch break;
+                    continue;
+                },
+                error.ReadFailed => break,
+            }) orelse break;
             const msg = std.mem.trim(u8, line, " \r\t");
             if (msg.len == 0) continue;
 
@@ -581,6 +591,7 @@ pub fn main(init: std.process.Init) !void {
             try tok.encode(gpa, text.items, first, true, &tokens);
             first = false;
             std.debug.print("\x1b[1;35mAssistant>\x1b[0m ", .{});
+            gen_mod.interrupted.store(false, .monotonic);
             pending = gen.run(tokens.items, cur_n_predict, out) catch |e| blk: {
                 if (e != error.ContextFull) return e;
                 std.debug.print("\n[context full: pos {d}/{d}. Attempting context shift...]\n", .{ st.pos, st.ctx });
@@ -589,10 +600,20 @@ pub fn main(init: std.process.Init) !void {
                     // plus a contiguous tail of recent conversation tokens.
                     const sink_count: usize = @min(4, gen.cached.items.len);
                     const needed = tokens.items.len + sink_count;
-                    const max_tail = if (st.ctx * 3 / 4 > needed) (st.ctx * 3 / 4) - needed else st.ctx / 2;
+                    const max_tail = if (st.ctx * 3 / 4 > needed)
+                        (st.ctx * 3 / 4) - needed
+                    else if (st.ctx > needed + 1)
+                        st.ctx - needed - 1
+                    else
+                        0;
                     const avail = gen.cached.items.len - sink_count;
                     const tail_len = @min(avail, max_tail);
                     const tail_start = gen.cached.items.len - tail_len;
+
+                    if (sink_count + tail_len + tokens.items.len >= st.ctx) {
+                        std.debug.print("\n[context full: turn ({d} tok) exceeds ctx {d}. Use /reset or /clear to restart]\n", .{ tokens.items.len, st.ctx });
+                        continue;
+                    }
 
                     var shifted: std.ArrayList(u32) = .empty;
                     defer shifted.deinit(gpa);
@@ -602,6 +623,8 @@ pub fn main(init: std.process.Init) !void {
                     gen.reset();
                     break :blk gen.run(shifted.items, cur_n_predict, out) catch |e2| {
                         std.debug.print("\n[StreamingLLM context shift failed: {s}. Use /reset or /clear to restart]\n", .{@errorName(e2)});
+                        first = true;
+                        pending = null;
                         continue;
                     };
                 } else {
@@ -667,7 +690,8 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn bench(gpa: std.mem.Allocator, io: std.Io, st: *model_mod.State, pp: usize, tg: usize) !void {
-    if (pp + tg > st.ctx) fail("bench needs ctx >= {d}", .{pp + tg});
+    const total = std.math.add(usize, pp, tg) catch fail("bench sizes overflow", .{});
+    if (total > st.ctx) fail("bench needs ctx >= {d}", .{total});
     const toks = try gpa.alloc(u32, @max(pp, 1));
     defer gpa.free(toks);
     for (toks, 0..) |*t, i| t.* = @intCast((i * 7919 + 13) % st.model.cfg.vocab);

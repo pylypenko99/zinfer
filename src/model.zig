@@ -130,8 +130,8 @@ pub const Tensor = struct {
 
 pub const Attention = struct {
     wq: Tensor,
-    wk: Tensor,
-    wv: Tensor,
+    wk: ?Tensor = null,
+    wv: ?Tensor = null,
     wo: Tensor,
     /// Per-head sigmoid output gate (LFM3).
     gate: ?Tensor = null,
@@ -223,6 +223,7 @@ pub const LoadOptions = struct {
 
 pub const Model = struct {
     file: gguf.File,
+    arch_prefix: []const u8 = "",
     cfg: Config,
     /// Token embeddings, read row-wise straight from the mapped file.
     embd: Tensor,
@@ -295,7 +296,9 @@ pub const Model = struct {
         for (self.layers) |*L| {
             switch (L.mixer) {
                 .attention => |*A| {
-                    try list.appendSlice(gpa, &.{ &A.wq, &A.wk, &A.wv, &A.wo });
+                    try list.appendSlice(gpa, &.{ &A.wq, &A.wo });
+                    if (A.wk) |*wk| try list.append(gpa, wk);
+                    if (A.wv) |*wv| try list.append(gpa, wv);
                     if (A.gate) |*g| try list.append(gpa, g);
                 },
                 .shortconv => |*C| try list.appendSlice(gpa, &.{ &C.in_proj, &C.out_proj }),
@@ -359,7 +362,7 @@ pub const Model = struct {
         self.weights = region;
         // The 2-bit coarse copy of lm_head is quantized from the GGUF rows,
         // before the loop below repacks the output weights.
-        if (prune_vocab and use_repack and self.output.canRepack() and self.output.cols % 32 == 0) {
+        if (prune_vocab and use_repack and self.output.canRepack() and self.output.cols % 32 == 0 and self.output.rows / 8 > 512 + 64) {
             const t = &self.output;
             const gbytes = repack.coarseGroupBytes(t.cols);
             const coarse = try gpa.alignedAlloc(u8, .@"64", t.rows / 8 * gbytes);
@@ -389,7 +392,7 @@ pub const Model = struct {
     }
 
     fn key(self: *const Model, buf: []u8, comptime suffix: []const u8) []const u8 {
-        return std.fmt.bufPrint(buf, "{s}." ++ suffix, .{@tagName(self.cfg.arch)}) catch unreachable;
+        return std.fmt.bufPrint(buf, "{s}." ++ suffix, .{self.arch_prefix}) catch unreachable;
     }
 
     fn readConfig(self: *Model) !void {
@@ -403,6 +406,7 @@ pub const Model = struct {
             std.log.err("unsupported architecture '{s}' (supported: llama, qwen2, qwen3, lfm2, lfm3, gemma3, gemma4, qwen2moe, mixtral, deepseek2)", .{arch_s});
             return error.UnsupportedArchitecture;
         };
+        self.arch_prefix = arch_s;
         self.cfg.arch = arch;
         var kb: [128]u8 = undefined;
         const req = struct {
@@ -417,6 +421,7 @@ pub const Model = struct {
         c.dim = try req(f, self.key(&kb, "embedding_length"));
         c.n_layers = try req(f, self.key(&kb, "block_count"));
         c.n_heads = try req(f, self.key(&kb, "attention.head_count"));
+        if (c.dim == 0 or c.n_layers == 0 or c.n_layers > max_layers or c.n_heads == 0) return error.InvalidConfig;
         c.n_kv_heads = 0;
         for (0..c.n_layers) |i| c.n_kv_heads = @max(c.n_kv_heads, self.layerKvHeads(i));
         if (c.n_kv_heads == 0) return error.InvalidConfig;
@@ -440,6 +445,7 @@ pub const Model = struct {
         };
         c.head_dim = @intCast(f.getUint(self.key(&kb, "attention.key_length")) orelse c.dim / c.n_heads);
         c.key_length_swa = @intCast(f.getUint(self.key(&kb, "attention.key_length_swa")) orelse c.head_dim);
+        if (c.head_dim == 0 or c.key_length_swa == 0) return error.InvalidConfig;
         c.q_dim = c.n_heads * c.head_dim;
         c.kv_dim = c.n_kv_heads * c.head_dim;
         c.eps = @floatCast(f.getFloat(self.key(&kb, "attention.layer_norm_rms_epsilon")) orelse 1e-5);
@@ -468,14 +474,18 @@ pub const Model = struct {
         c.final_logit_softcapping = @floatCast(f.getFloat(self.key(&kb, "final_logit_softcapping")) orelse 0);
         c.n_embd_per_layer = @intCast(f.getUint(self.key(&kb, "embedding_length_per_layer_input")) orelse 0);
         c.shared_kv_layers = @intCast(f.getUint(self.key(&kb, "attention.shared_kv_layers")) orelse 0);
+        if (c.shared_kv_layers >= c.n_layers) return error.InvalidConfig;
         if (arch == .gemma4) {
-            c.n_rot = 128;
-            c.n_rot_swa = 256;
+            c.n_rot = @min(@as(usize, 128), c.head_dim);
+            c.n_rot_swa = @min(@as(usize, 256), c.key_length_swa);
         }
         c.n_experts = @intCast(f.getUint(self.key(&kb, "expert_count")) orelse f.getUint("expert_count") orelse 0);
         c.n_experts_used = @intCast(f.getUint(self.key(&kb, "expert_used_count")) orelse f.getUint("expert_used_count") orelse @min(c.n_experts, 2));
         c.n_shared_experts = @intCast(f.getUint(self.key(&kb, "expert_shared_count")) orelse f.getUint("expert_shared_count") orelse 0);
         c.expert_feed_forward_length = @intCast(f.getUint(self.key(&kb, "expert_feed_forward_length")) orelse c.ffn_dim);
+        if (c.n_experts > 0 and (c.n_experts_used == 0 or c.n_experts_used > max_active_experts or c.expert_feed_forward_length == 0)) {
+            return error.InvalidConfig;
+        }
         c.expert_weights_scale = @floatCast(f.getFloat(self.key(&kb, "expert_weights_scale")) orelse 1.0);
         if (arch == .gemma3) {
             // gemma_pytorch: the 27B scales queries by 1 / sqrt(dim / n_heads).
@@ -486,7 +496,7 @@ pub const Model = struct {
             if (kv == 0 and c.conv_kernel < 2) return error.InvalidConfig;
             if (kv != 0 and c.n_heads % kv != 0) return error.InvalidConfig;
         }
-        if (c.n_rot > c.head_dim or c.n_rot % 2 != 0) return error.InvalidConfig;
+        if (c.n_rot > c.head_dim or c.n_rot % 2 != 0 or c.n_rot_swa > c.key_length_swa or c.n_rot_swa % 2 != 0) return error.InvalidConfig;
     }
 
     /// KV heads of layer `i`; 0 marks a short-convolution layer. The GGUF
@@ -521,8 +531,8 @@ pub const Model = struct {
                 break :blk n == 0 or i % n < n - 1;
             },
             .gemma4 => blk: {
-                if (self.file.getArray(k)) |a| break :blk a.elem == .bool and i < a.len and a.item(u8, i) != 0;
-                break :blk false;
+                const n = self.file.getUint(k) orelse break :blk false;
+                break :blk n == 0 or i % n < n - 1;
             },
             else => false,
         };
@@ -569,16 +579,22 @@ pub const Model = struct {
             .data = ti.data.ptr,
             .rows = @intCast(ti.dims[1]),
             .cols = cols,
-            .row_bytes = ti.typ.rowBytes(cols).?,
+            .row_bytes = ti.typ.rowBytes(cols) orelse return error.BadTensorShape,
         };
     }
 
     fn vector(self: *Model, gpa: Allocator, name: []const u8, n: usize) ![]const f32 {
         const t = try self.tensor(name, n, 1);
-        if (t.typ == .f32) return @as([*]const f32, @ptrCast(@alignCast(t.data)))[0..n];
+        if (t.typ == .f32 and std.mem.isAligned(@intFromPtr(t.data), @alignOf(f32))) {
+            return @as([*]const f32, @ptrCast(@alignCast(t.data)))[0..n];
+        }
         const buf = try gpa.alloc(f32, n);
         errdefer gpa.free(buf);
-        quant.dequantRow(t.typ, t.data, buf);
+        if (t.typ == .f32) {
+            @memcpy(std.mem.sliceAsBytes(buf), t.data[0 .. n * 4]);
+        } else {
+            quant.dequantRow(t.typ, t.data, buf);
+        }
         try self.owned.append(gpa, buf);
         return buf;
     }
@@ -619,7 +635,7 @@ pub const Model = struct {
                 var j: usize = i;
                 while (j > 0) {
                     j -= 1;
-                    if (j < first_shared and self.layerIsSwa(j) == is_swa) {
+                    if (j < first_shared and self.layerKvHeads(j) > 0 and self.layerIsSwa(j) == is_swa) {
                         src = j;
                         break;
                     }
@@ -627,27 +643,52 @@ pub const Model = struct {
                 kv_source[i] = src;
             }
         }
-        var layer_kv_slots: [max_layers]usize = undefined;
+        var layer_kv_slots: [max_layers]?usize = @splat(null);
         for (self.layers, 0..) |*L, i| {
             const n = struct {
                 fn f(buf: []u8, l: usize, comptime s: []const u8) []const u8 {
                     return std.fmt.bufPrint(buf, "blk.{d}." ++ s, .{l}) catch unreachable;
                 }
             }.f;
+            var experts_alloc: ?[]Expert = null;
+            errdefer if (experts_alloc) |ex| gpa.free(ex);
+
             var layer_ffn: Ffn = undefined;
             if (c.n_experts > 0) {
-                var experts = try gpa.alloc(Expert, c.n_experts);
+                const experts = try gpa.alloc(Expert, c.n_experts);
+                experts_alloc = experts;
                 const gate_exps_name = n(&nb, i, "ffn_gate_exps.weight");
                 if (self.file.tensors.contains(gate_exps_name)) {
-                    const g_info = self.file.tensors.get(gate_exps_name).?;
-                    const u_info = self.file.tensors.get(n(&nb, i, "ffn_up_exps.weight")).?;
-                    const d_info = self.file.tensors.get(n(&nb, i, "ffn_down_exps.weight")).?;
-                    const g_row_bytes = g_info.typ.rowBytes(c.dim) orelse return error.UnsupportedQuantType;
-                    const u_row_bytes = u_info.typ.rowBytes(c.dim) orelse return error.UnsupportedQuantType;
-                    const d_row_bytes = d_info.typ.rowBytes(c.expert_feed_forward_length) orelse return error.UnsupportedQuantType;
-                    const g_slice_bytes = c.expert_feed_forward_length * g_row_bytes;
-                    const u_slice_bytes = c.expert_feed_forward_length * u_row_bytes;
-                    const d_slice_bytes = c.dim * d_row_bytes;
+                    const g_info = self.file.tensors.get(gate_exps_name) orelse return error.MissingTensor;
+                    const u_info = self.file.tensors.get(n(&nb, i, "ffn_up_exps.weight")) orelse return error.MissingTensor;
+                    const d_info = self.file.tensors.get(n(&nb, i, "ffn_down_exps.weight")) orelse return error.MissingTensor;
+                    if (!quant.isSupported(g_info.typ) or !quant.isSupported(u_info.typ) or !quant.isSupported(d_info.typ)) {
+                        return error.UnsupportedTensorType;
+                    }
+                    if (g_info.n_dims != 3 or u_info.n_dims != 3 or d_info.n_dims != 3 or
+                        g_info.dims[0] != c.dim or g_info.dims[1] != c.expert_feed_forward_length or g_info.dims[2] != c.n_experts or
+                        u_info.dims[0] != c.dim or u_info.dims[1] != c.expert_feed_forward_length or u_info.dims[2] != c.n_experts or
+                        d_info.dims[0] != c.expert_feed_forward_length or d_info.dims[1] != c.dim or d_info.dims[2] != c.n_experts)
+                    {
+                        return error.BadTensorShape;
+                    }
+                    if ((c.dim % 256 != 0 and (quant.actKind(g_info.typ) == .q8k or quant.actKind(u_info.typ) == .q8k)) or
+                        (c.expert_feed_forward_length % 256 != 0 and quant.actKind(d_info.typ) == .q8k))
+                    {
+                        return error.BadTensorShape;
+                    }
+                    const g_row_bytes = g_info.typ.rowBytes(c.dim) orelse return error.BadTensorShape;
+                    const u_row_bytes = u_info.typ.rowBytes(c.dim) orelse return error.BadTensorShape;
+                    const d_row_bytes = d_info.typ.rowBytes(c.expert_feed_forward_length) orelse return error.BadTensorShape;
+                    const g_slice_bytes = std.math.mul(usize, c.expert_feed_forward_length, g_row_bytes) catch return error.BadTensorShape;
+                    const u_slice_bytes = std.math.mul(usize, c.expert_feed_forward_length, u_row_bytes) catch return error.BadTensorShape;
+                    const d_slice_bytes = std.math.mul(usize, c.dim, d_row_bytes) catch return error.BadTensorShape;
+                    const g_total = std.math.mul(usize, c.n_experts, g_slice_bytes) catch return error.BadTensorShape;
+                    const u_total = std.math.mul(usize, c.n_experts, u_slice_bytes) catch return error.BadTensorShape;
+                    const d_total = std.math.mul(usize, c.n_experts, d_slice_bytes) catch return error.BadTensorShape;
+                    if (g_info.data.len < g_total or u_info.data.len < u_total or d_info.data.len < d_total) {
+                        return error.BadTensorShape;
+                    }
 
                     for (0..c.n_experts) |e| {
                         experts[e] = .{
@@ -737,16 +778,22 @@ pub const Model = struct {
                 const is_swa = self.layerIsSwa(i);
                 const is_shared = (c.shared_kv_layers > 0 and i >= c.n_layers - c.shared_kv_layers);
                 const has_kv = !is_shared;
-                const kv_slot = if (has_kv) self.n_attn_layers else layer_kv_slots[kv_source[i]];
-                if (has_kv) {
-                    layer_kv_slots[i] = kv_slot;
+                const kv_slot: usize = if (has_kv) blk: {
+                    const slot = self.n_attn_layers;
+                    layer_kv_slots[i] = slot;
                     self.n_attn_layers += 1;
-                }
+                    break :blk slot;
+                } else layer_kv_slots[kv_source[i]] orelse return error.InvalidConfig;
                 const l_hd = if (c.arch == .gemma4 and is_swa) c.key_length_swa else c.head_dim;
                 const l_q_dim = c.n_heads * l_hd;
                 const l_kv_dim = kv * l_hd;
                 const l_n_rot = if (c.arch == .gemma4 and is_swa) c.n_rot_swa else c.n_rot;
-                const l_attn_scale: f32 = if (c.arch == .gemma4) 1.0 else 1.0 / @sqrt(@as(f32, @floatFromInt(l_hd)));
+                const l_attn_scale: f32 = if (c.arch == .gemma4)
+                    1.0
+                else if (c.arch == .gemma3)
+                    c.attn_scale
+                else
+                    1.0 / @sqrt(@as(f32, @floatFromInt(l_hd)));
 
                 if (c.arch == .deepseek2 or self.file.tensors.contains(n(&nb, i, "attn_kv_a_mqa.weight"))) {
                     std.log.err("DeepSeek MLA latent projections (attn_kv_a_mqa) detected on layer {d}. Full end-to-end MLA graph execution is under development.", .{i});
@@ -755,8 +802,8 @@ pub const Model = struct {
 
                 L.mixer = .{ .attention = .{
                     .wq = try self.tensor(n(&nb, i, "attn_q.weight"), c.dim, l_q_dim),
-                    .wk = try self.tensor(n(&nb, i, "attn_k.weight"), c.dim, l_kv_dim),
-                    .wv = try self.tensor(n(&nb, i, "attn_v.weight"), c.dim, l_kv_dim),
+                    .wk = if (has_kv) try self.tensor(n(&nb, i, "attn_k.weight"), c.dim, l_kv_dim) else null,
+                    .wv = if (has_kv) try self.tensor(n(&nb, i, "attn_v.weight"), c.dim, l_kv_dim) else null,
                     .wo = try self.tensor(n(&nb, i, "attn_output.weight"), l_q_dim, c.dim),
                     .gate = if (self.file.tensors.contains(n(&nb, i, "attn_gate.weight"))) try self.tensor(n(&nb, i, "attn_gate.weight"), c.dim, c.n_heads) else null,
                     .bq = try self.optVector(gpa, n(&nb, i, "attn_q.bias"), l_q_dim),
@@ -779,8 +826,9 @@ pub const Model = struct {
                 L.inp_gate = if (self.file.tensors.contains(n(&nb, i, "inp_gate.weight"))) try self.tensor(n(&nb, i, "inp_gate.weight"), c.dim, c.n_embd_per_layer) else null;
                 L.proj = if (self.file.tensors.contains(n(&nb, i, "proj.weight"))) try self.tensor(n(&nb, i, "proj.weight"), c.n_embd_per_layer, c.dim) else null;
                 L.per_layer_post_norm = try self.optVector(gpa, n(&nb, i, "post_norm.weight"), c.dim);
-                L.layer_output_scale = self.optScalar(n(&nb, i, "layer_output_scale.weight"));
             }
+            L.layer_output_scale = self.optScalar(n(&nb, i, "layer_output_scale.weight"));
+            experts_alloc = null;
             self.n_initialized_layers += 1;
         }
     }
@@ -835,7 +883,7 @@ const Act = struct {
     fn init(gpa: Allocator, n: usize, bmax: usize) !Act {
         const f = try gpa.alignedAlloc(f32, .@"64", n * bmax);
         errdefer gpa.free(f);
-        const q8k = try gpa.alloc(quant.Q8K, if (n % 256 == 0) n / 256 * bmax else 0);
+        const q8k = try gpa.alloc(quant.Q8K, (n / 256) * bmax);
         errdefer gpa.free(q8k);
         return .{ .n = n, .f = f, .q8k = q8k, .q8b = try gpa.alloc(quant.Q8B, n / 32 * bmax) };
     }
@@ -1055,7 +1103,7 @@ fn ffnWorkerFusedX8(comptime t: GgmlType, job: *FfnJob) void {
                         var ptrs: [n][*]const u8 = undefined;
                         inline for (0..n) |k| ptrs[k] = job.act.rowPtr(kind, job.tok_offset + tk + k);
                         const vg = repack.gemm(t, n, gg, ptrs, job.gate.cols);
-                        const dead_thresh: f32 = if (gelu) -4.0 else -6.0;
+                        const dead_thresh: f32 = if (gelu) ffn.gelu_dead_threshold else ffn.silu_dead_threshold;
                         var all_dead = true;
                         inline for (0..n) |k| {
                             if (@reduce(.Max, vg[k]) > dead_thresh) all_dead = false;
@@ -1463,11 +1511,15 @@ pub const State = struct {
     conv_checkpoint: []f32,
     coarse_scores: []f32 = &.{},
     cands: []u32 = &.{},
+    disable_prune: bool = false,
 
     pub fn init(gpa: Allocator, model: *const Model, pool: *Pool, ctx: usize, bmax: usize, cache_type: CacheType) !State {
         const c = &model.cfg;
-        if (c.head_dim % 8 != 0 or c.head_dim > max_head_dim) return error.UnsupportedHeadDim;
-        if (cache_type != .f16 and c.head_dim % 32 != 0) return error.UnsupportedHeadDim;
+        const max_hd = @max(c.head_dim, c.key_length_swa);
+        if (c.head_dim % 8 != 0 or c.key_length_swa % 8 != 0 or max_hd > max_head_dim) return error.UnsupportedHeadDim;
+        if (cache_type != .f16 and (c.head_dim % 32 != 0 or c.key_length_swa % 32 != 0)) return error.UnsupportedHeadDim;
+        const max_q_dim = c.n_heads * max_hd;
+        const max_kv_dim = c.n_kv_heads * max_hd;
         var s: State = undefined;
         s.gpa = gpa;
         s.model = model;
@@ -1477,21 +1529,22 @@ pub const State = struct {
         s.bmax = batch_cap;
         s.pos = 0;
         s.cache_type = cache_type;
+        s.disable_prune = false;
         s.ctx_pad = std.mem.alignForward(usize, ctx, kv_tile);
         const hist = if (c.conv_kernel > 0) c.conv_kernel - 1 else 0;
         const has_conv = model.n_conv_layers > 0;
         s.xn = try Act.init(gpa, c.dim, batch_cap);
         errdefer s.xn.deinit(gpa);
-        s.att = try Act.init(gpa, c.q_dim, batch_cap);
+        s.att = try Act.init(gpa, max_q_dim, batch_cap);
         errdefer s.att.deinit(gpa);
         s.hb = try Act.init(gpa, @max(c.ffn_dim, c.expert_feed_forward_length), batch_cap);
         errdefer s.hb.deinit(gpa);
         // Plain f32 buffers: one allocation each, freed together on failure.
         const bufs = .{
             .{ "x", batch_cap * c.dim },
-            .{ "q", batch_cap * c.q_dim },
-            .{ "k", batch_cap * c.kv_dim },
-            .{ "v", batch_cap * c.kv_dim },
+            .{ "q", batch_cap * max_q_dim },
+            .{ "k", batch_cap * max_kv_dim },
+            .{ "v", batch_cap * max_kv_dim },
             .{ "logits", (max_spec + 1) * c.vocab },
             .{ "rope_cs", batch_cap * c.n_rot },
             .{ "rope_cs_swa", if (model.inv_freq_swa.len > 0) batch_cap * (if (c.arch == .gemma4) c.n_rot_swa else c.n_rot) else 0 },
@@ -1501,7 +1554,7 @@ pub const State = struct {
             .{ "conv_hist", if (has_conv) (hist + batch_cap) * c.dim else 0 },
             .{ "conv_state", model.n_conv_layers * hist * c.dim },
             .{ "conv_checkpoint", if (has_conv) (max_spec + 1) * model.n_conv_layers * hist * c.dim else 0 },
-            .{ "flash_o", max_flash_chunks * c.q_dim },
+            .{ "flash_o", max_flash_chunks * max_q_dim },
             .{ "flash_m", max_flash_chunks * c.n_heads },
             .{ "flash_l", max_flash_chunks * c.n_heads },
             .{ "router_logits", if (c.n_experts > 0) batch_cap * c.n_experts else 0 },
@@ -1521,6 +1574,7 @@ pub const State = struct {
         if (c.n_embd_per_layer > 0) {
             s.ple_act = try Act.init(gpa, c.n_embd_per_layer, batch_cap);
         }
+        errdefer if (c.n_embd_per_layer > 0) s.ple_act.deinit(gpa);
         @memset(s.conv_state, 0);
 
         s.slot_offsets = try gpa.alloc(usize, model.n_attn_layers);
@@ -1572,15 +1626,15 @@ pub const State = struct {
         s.k_cache = try gpa.alignedAlloc(u8, .@"32", total_k_bytes);
         errdefer gpa.free(s.k_cache);
         s.v_cache = try gpa.alignedAlloc(u8, .@"32", total_v_bytes);
+        errdefer gpa.free(s.v_cache);
+        s.coarse_scores = &.{};
+        s.cands = &.{};
+        errdefer if (s.coarse_scores.len > 0) gpa.free(s.coarse_scores);
+        errdefer if (s.cands.len > 0) gpa.free(s.cands);
         if (model.output_coarse != null) {
             const n_groups = c.vocab / 8;
             s.coarse_scores = try gpa.alloc(f32, n_groups);
-            errdefer gpa.free(s.coarse_scores);
             s.cands = try gpa.alloc(u32, 512 + 64);
-            errdefer gpa.free(s.cands);
-        } else {
-            s.coarse_scores = &.{};
-            s.cands = &.{};
         }
 
         // NTK-aware scaled RoPE for extended context beyond training length
@@ -1722,9 +1776,9 @@ pub const State = struct {
         outs[n_outs] = .{ .w = &A.wq, .out = s.q.ptr, .stride = q_dim };
         n_outs += 1;
         if (A.has_kv) {
-            outs[n_outs] = .{ .w = &A.wk, .out = s.k.ptr, .stride = kv_dim };
+            outs[n_outs] = .{ .w = &A.wk.?, .out = s.k.ptr, .stride = kv_dim };
             n_outs += 1;
-            outs[n_outs] = .{ .w = &A.wv, .out = s.v.ptr, .stride = kv_dim };
+            outs[n_outs] = .{ .w = &A.wv.?, .out = s.v.ptr, .stride = kv_dim };
             n_outs += 1;
         }
         if (A.gate) |*g| {
@@ -2115,10 +2169,11 @@ pub const State = struct {
             }
         }
 
-        for (0..fixed_count) |i| s.cands[i] = @intCast(i);
-        var actual_cands: usize = fixed_count;
-        for (heap_indices) |g| {
-            if (g >= fixed_count) {
+        const fixed = @min(fixed_count, n_groups);
+        for (0..fixed) |i| s.cands[i] = @intCast(i);
+        var actual_cands: usize = fixed;
+        for (heap_indices[0..heap_size]) |g| {
+            if (g >= fixed) {
                 s.cands[actual_cands] = g;
                 actual_cands += 1;
             }
@@ -2255,6 +2310,7 @@ pub const State = struct {
                 const exp = &moe.experts[exp_idx];
 
                 s.xn.prepare(quant.actKind(exp.w_gate.typ), s.pool);
+                s.xn.prepare(quant.actKind(exp.w_up.typ), s.pool);
 
                 const rc = rowsChunk(ffn_dim, s.pool.nth);
                 var fj: FfnJob = .{
@@ -2269,7 +2325,7 @@ pub const State = struct {
                     .chunks = .init((ffn_dim + rc - 1) / rc, 1),
                 };
                 s.pool.run(&fj, ffnWorker);
-                s.hb.reset(1);
+                s.hb.resetDim(ffn_dim, 1);
 
                 // Down projection into s.tmp
                 s.matmul(&.{.{ .w = &exp.w_down, .out = s.tmp.ptr, .stride = dim, .accumulate = false }}, &s.hb);
@@ -2290,7 +2346,9 @@ pub const State = struct {
             // 6. Optional shared expert
             if (moe.shared) |*sh| {
                 s.xn.prepare(quant.actKind(sh.w_gate.typ), s.pool);
-                const rc = rowsChunk(c.ffn_dim, s.pool.nth);
+                s.xn.prepare(quant.actKind(sh.w_up.typ), s.pool);
+                const sh_ffn = sh.w_gate.rows;
+                const rc = rowsChunk(sh_ffn, s.pool.nth);
                 var fj: FfnJob = .{
                     .gate = &sh.w_gate,
                     .up = &sh.w_up,
@@ -2300,10 +2358,10 @@ pub const State = struct {
                     .tok_offset = t,
                     .rows_chunk = rc,
                     .gelu = c.gelu,
-                    .chunks = .init((c.ffn_dim + rc - 1) / rc, 1),
+                    .chunks = .init((sh_ffn + rc - 1) / rc, 1),
                 };
                 s.pool.run(&fj, ffnWorker);
-                s.hb.reset(1);
+                s.hb.resetDim(sh.w_down.cols, 1);
 
                 s.matmul(&.{.{ .w = &sh.w_down, .out = s.tmp.ptr, .stride = dim, .accumulate = false }}, &s.hb);
 
@@ -2411,6 +2469,7 @@ pub const State = struct {
                 .dense => |*d| {
                     const ffn_kind = quant.actKind(d.w_gate.typ);
                     s.fusedNorm(nt, s.x.ptr, L.ffn_norm, ffn_kind);
+                    s.xn.prepare(quant.actKind(d.w_up.typ), s.pool);
                     const l_ffn = d.w_gate.rows;
                     const rc = rowsChunk(l_ffn, s.pool.nth);
                     var fj: FfnJob = .{ .gate = &d.w_gate, .up = &d.w_up, .act = &s.xn, .out = s.hb.f, .ntok = nt, .rows_chunk = rc, .gelu = c.gelu, .chunks = .init((l_ffn + rc - 1) / rc, 1) };
@@ -2484,7 +2543,7 @@ pub const State = struct {
             const start = tokens.len - n_logits;
             const out_kind = quant.actKind(m.output.typ);
             s.fusedNorm(n_logits, s.x.ptr + start * c.dim, m.out_norm, out_kind);
-            if (m.output_coarse != null) {
+            if (m.output_coarse != null and !s.disable_prune) {
                 for (0..n_logits) |t| s.outputCoarseToFine(t);
             } else {
                 s.matmul(&.{.{ .w = &m.output, .out = s.logits.ptr, .stride = c.vocab }}, &s.xn);
@@ -2493,6 +2552,7 @@ pub const State = struct {
                 const cap = c.final_logit_softcapping;
                 const cap_v: V8f = @splat(cap);
                 const inv_cap_v: V8f = @splat(1.0 / cap);
+                const neg_inf_v: V8f = @splat(-std.math.inf(f32));
                 for (0..n_logits) |t| {
                     const l_tok = s.logits[t * c.vocab ..][0..c.vocab];
                     var i: usize = 0;
@@ -2504,11 +2564,11 @@ pub const State = struct {
                             const z_clamped = @min(@max(z, @as(V8f, @splat(-9.0))), @as(V8f, @splat(9.0)));
                             const e2z = @exp(z_clamped * @as(V8f, @splat(2.0)));
                             const tanh_z = (e2z - @as(V8f, @splat(1.0))) / (e2z + @as(V8f, @splat(1.0)));
-                            l_tok[offset..][0..8].* = cap_v * tanh_z;
+                            l_tok[offset..][0..8].* = @select(f32, v == neg_inf_v, v, cap_v * tanh_z);
                         }
                     }
                     while (i < l_tok.len) : (i += 1) {
-                        l_tok[i] = cap * std.math.tanh(l_tok[i] / cap);
+                        if (l_tok[i] > -std.math.inf(f32)) l_tok[i] = cap * std.math.tanh(l_tok[i] / cap);
                     }
                 }
             }
@@ -2517,6 +2577,7 @@ pub const State = struct {
 
     /// Append tokens to the context and return logits for the last `n_logits` tokens.
     pub fn forwardN(s: *State, tokens: []const u32, n_logits: usize) ![]f32 {
+        for (tokens) |tok| if (tok >= s.model.cfg.vocab) return error.InvalidToken;
         if (s.pos + tokens.len > s.ctx) return error.ContextFull;
         if (n_logits > max_spec + 1 or n_logits > tokens.len) return error.TooManyLogits;
         if (tokens.len <= s.bmax) {

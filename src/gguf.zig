@@ -41,7 +41,7 @@ pub const GgmlType = enum(u32) {
     pub fn rowBytes(t: GgmlType, n: usize) ?usize {
         const l = t.layout() orelse return null;
         if (n % l.block != 0) return null;
-        return n / l.block * l.bytes;
+        return std.math.mul(usize, n / l.block, l.bytes) catch null;
     }
 };
 
@@ -78,8 +78,8 @@ pub const Array = struct {
     /// Raw element bytes (for strings: length-prefixed sequence).
     data: []const u8,
 
-    pub fn strings(a: Array) StringIter {
-        std.debug.assert(a.elem == .string);
+    pub fn strings(a: Array) ?StringIter {
+        if (a.elem != .string) return null;
         return .{ .data = a.data };
     }
 
@@ -97,8 +97,11 @@ pub const StringIter = struct {
     data: []const u8,
     pos: usize = 0,
 
-    pub fn next(it: *StringIter) []const u8 {
-        const n: usize = @intCast(std.mem.readInt(u64, it.data[it.pos..][0..8], .little));
+    pub fn next(it: *StringIter) ?[]const u8 {
+        if (it.pos > it.data.len or it.data.len - it.pos < 8) return null;
+        const raw_n = std.mem.readInt(u64, it.data[it.pos..][0..8], .little);
+        const n = std.math.cast(usize, raw_n) orelse return null;
+        if (n > it.data.len - it.pos - 8) return null;
         const s = it.data[it.pos + 8 ..][0..n];
         it.pos += 8 + n;
         return s;
@@ -140,7 +143,7 @@ pub const File = struct {
     pub fn open(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !File {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
-        const size: usize = @intCast(try file.length(io));
+        const size = std.math.cast(usize, try file.length(io)) orelse return error.InvalidGguf;
         if (size < 24) return error.InvalidGguf;
         const map = try platform.mapFileReadOnly(file.handle, size);
         errdefer platform.unmapFile(map);
@@ -218,17 +221,21 @@ pub const File = struct {
         if (!std.mem.eql(u8, try c.bytes(4), "GGUF")) return error.NotGguf;
         self.version = try c.int(u32);
         if (self.version < 2) return error.UnsupportedGgufVersion;
-        const n_tensors: usize = @intCast(try c.int(u64));
-        const n_kv: usize = @intCast(try c.int(u64));
+        const n_tensors = std.math.cast(usize, try c.int(u64)) orelse return error.InvalidGguf;
+        const n_kv = std.math.cast(usize, try c.int(u64)) orelse return error.InvalidGguf;
 
-        try self.kv.ensureTotalCapacity(gpa, @intCast(n_kv));
+        if (n_kv > (c.buf.len - c.pos) / 12) return error.InvalidGguf;
+        const kv_cap = std.math.cast(u32, n_kv) orelse return error.InvalidGguf;
+        try self.kv.ensureTotalCapacity(gpa, kv_cap);
         for (0..n_kv) |_| {
             const key = try c.string();
             const t: ValueType = @fromBackingInt(@intCast(try c.int(u32)));
             self.kv.putAssumeCapacity(key, try c.value(t));
         }
 
-        try self.tensors.ensureTotalCapacity(gpa, @intCast(n_tensors));
+        if (n_tensors > (c.buf.len - c.pos) / 24) return error.InvalidGguf;
+        const t_cap = std.math.cast(u32, n_tensors) orelse return error.InvalidGguf;
+        try self.tensors.ensureTotalCapacity(gpa, t_cap);
         for (0..n_tensors) |_| {
             var ti: TensorInfo = .{ .name = try c.string(), .dims = .{ 1, 1, 1, 1 }, .n_dims = try c.int(u32), .typ = undefined, .offset = undefined };
             if (ti.n_dims > 4) return error.InvalidGguf;
@@ -238,14 +245,19 @@ pub const File = struct {
             self.tensors.putAssumeCapacity(ti.name, ti);
         }
 
-        const alignment: usize = @intCast(self.getUint("general.alignment") orelse 32);
-        self.data_offset = std.mem.alignForward(usize, c.pos, alignment);
+        const raw_align = self.getUint("general.alignment") orelse 32;
+        const alignment = std.math.cast(usize, raw_align) orelse return error.InvalidGguf;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return error.InvalidGguf;
+        const aligned = std.math.add(usize, c.pos, alignment - 1) catch return error.InvalidGguf;
+        self.data_offset = aligned & ~(alignment - 1);
+        if (self.data_offset > self.map.len) return error.InvalidGguf;
 
         var it = self.tensors.valueIterator();
         while (it.next()) |ti| {
             const l = ti.typ.layout() orelse continue; // reported at use site
             const elems = ti.nelems() orelse return error.InvalidGguf;
             const n: usize = std.math.cast(usize, elems) orelse return error.InvalidGguf;
+            if (ti.dims[0] % l.block != 0 or n % l.block != 0) return error.InvalidGguf;
             const nbytes = std.math.mul(usize, n / l.block, l.bytes) catch return error.InvalidGguf;
             const start = std.math.add(usize, self.data_offset, std.math.cast(usize, ti.offset) orelse return error.InvalidGguf) catch return error.InvalidGguf;
             const end = std.math.add(usize, start, nbytes) catch return error.InvalidGguf;
@@ -350,5 +362,78 @@ test "truncated and oversized GGUF inputs fail cleanly" {
         var f: File = .{ .map = copy };
         defer f.deinitTables(gpa);
         try std.testing.expect(std.meta.isError(f.parse(gpa)));
+    }
+}
+
+test "malformed GGUF counts, alignment, data_offset, and non-block tensors fail cleanly" {
+    const gpa = std.testing.allocator;
+    var buf: [256]u8 align(std.heap.page_size_min) = undefined;
+
+    // 1. n_kv overflowing u32 / exceeding buffer capacity
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 0, .little); // n_tensors
+        try w.writeInt(u64, (@as(u64, 1) << 32) + 1, .little); // n_kv
+        const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+        var f: File = .{ .map = bytes };
+        defer f.deinitTables(gpa);
+        try std.testing.expectError(error.InvalidGguf, f.parse(gpa));
+    }
+
+    // 2. Invalid general.alignment values: 0, 3 (non-power-of-two), and 1 << 63 (overflow)
+    for ([_]u64{ 0, 3, @as(u64, 1) << 63 }) |bad_align| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 0, .little); // n_tensors
+        try w.writeInt(u64, 1, .little); // n_kv
+        const k = "general.alignment";
+        try w.writeInt(u64, k.len, .little);
+        try w.writeAll(k);
+        try w.writeInt(u32, @intFromEnum(ValueType.u64), .little);
+        try w.writeInt(u64, bad_align, .little);
+        const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+        var f: File = .{ .map = bytes };
+        defer f.deinitTables(gpa);
+        try std.testing.expectError(error.InvalidGguf, f.parse(gpa));
+    }
+
+    // 3. data_offset > map.len (0 tensors, alignment larger than file)
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 0, .little);
+        try w.writeInt(u64, 1, .little);
+        const k = "general.alignment";
+        try w.writeInt(u64, k.len, .little);
+        try w.writeAll(k);
+        try w.writeInt(u32, @intFromEnum(ValueType.u64), .little);
+        try w.writeInt(u64, 4096, .little);
+        const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+        var f: File = .{ .map = bytes };
+        defer f.deinitTables(gpa);
+        try std.testing.expectError(error.InvalidGguf, f.parse(gpa));
+    }
+
+    // 4. q4_0 tensor with dims = [16] (not divisible by block size 32)
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 1, .little); // n_tensors
+        try w.writeInt(u64, 0, .little); // n_kv
+        try w.writeInt(u64, 1, .little);
+        try w.writeAll("t");
+        try w.writeInt(u32, 1, .little);
+        try w.writeInt(u64, 16, .little);
+        try w.writeInt(u32, @intFromEnum(GgmlType.q4_0), .little);
+        try w.writeInt(u64, 0, .little);
+        const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+        var f: File = .{ .map = bytes };
+        defer f.deinitTables(gpa);
+        try std.testing.expectError(error.InvalidGguf, f.parse(gpa));
     }
 }

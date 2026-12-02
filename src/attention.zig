@@ -33,6 +33,7 @@ const V8i32 = @Vector(8, i32);
 /// while diffusing heavy-tail outlier dimensions into Gaussian statistics via CLT.
 pub inline fn fwhtSimd(x: []f32) void {
     const n = x.len;
+    std.debug.assert(n > 0 and (n & (n - 1)) == 0);
     var len: usize = 1;
     while (len < n) : (len *= 2) {
         if (len >= 8) {
@@ -58,10 +59,15 @@ pub inline fn fwhtSimd(x: []f32) void {
             }
         }
     }
-    const norm_v: V8f = @splat(1.0 / @sqrt(@as(f32, @floatFromInt(n))));
-    var j: usize = 0;
-    while (j < n) : (j += 8) {
-        x[j..][0..8].* = @as(V8f, x[j..][0..8].*) * norm_v;
+    const norm_s = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
+    if (n >= 8) {
+        const norm_v: V8f = @splat(norm_s);
+        var j: usize = 0;
+        while (j < n) : (j += 8) {
+            x[j..][0..8].* = @as(V8f, x[j..][0..8].*) * norm_v;
+        }
+    } else {
+        for (x) |*v| v.* *= norm_s;
     }
 }
 
@@ -81,37 +87,38 @@ inline fn expV(x_in: V8f) V8f {
     y = @mulAdd(V8f, y, x2, x + @as(V8f, @splat(1.0)));
     const n: @Vector(8, i32) = @intFromFloat(fx);
     const p2: V8f = @bitCast((n + @as(@Vector(8, i32), @splat(127))) << @splat(23));
-    return y * p2;
+    return @select(f32, x_in < @as(V8f, @splat(-88.0)), @as(V8f, @splat(0.0)), y * p2);
 }
 
-/// PMM (Polynomial Maximization Method) scale estimation for 4-bit block quantization.
-/// Evaluates sample moments (m1..m4) and Kunchenko's non-Gaussian variance reduction
-/// factor g2 = 1 - gamma3^2 / (2 + gamma4) with asymmetric shift \hat{\theta} = m1 + h2 * (m2c - c2)
-/// where h2 = -c3 / (c4 + 2*c2^2), adapting the clipping boundary to skewed activation distributions.
-pub inline fn pmmScaleBlock32_q4(xs: *const [32]f32, amax: f32) f32 {
-    if (amax <= 1e-12) return 0;
+const PmmStats = struct { g2: f32, eta: f32 };
 
+inline fn pmmStats(xs: *const [32]f32, amax: f32) PmmStats {
+    const inv_a: V8f = @splat(1.0 / amax);
     var s1: V8f = @splat(0);
+    inline for (0..4) |j| {
+        const raw = @as(V8f, xs[j * 8 ..][0..8].*);
+        const clean = @select(f32, raw == raw, raw, @as(V8f, @splat(0)));
+        s1 += clean * inv_a;
+    }
+    const mu = @reduce(.Add, s1) / 32.0;
+    const mu_v: V8f = @splat(mu);
+
     var s2: V8f = @splat(0);
     var s3: V8f = @splat(0);
     var s4: V8f = @splat(0);
     inline for (0..4) |j| {
-        const v = @as(V8f, xs[j * 8 ..][0..8].*);
-        s1 += v;
-        const v2 = v * v;
-        s2 += v2;
-        s3 += v2 * v;
-        s4 += v2 * v2;
+        const raw = @as(V8f, xs[j * 8 ..][0..8].*);
+        const clean = @select(f32, raw == raw, raw, @as(V8f, @splat(0)));
+        const d = clean * inv_a - mu_v;
+        const d2 = d * d;
+        s2 += d2;
+        s3 += d2 * d;
+        s4 += d2 * d2;
     }
-    const m1 = @reduce(.Add, s1) / 32.0;
-    const m2 = @reduce(.Add, s2) / 32.0;
-    const var_c = @max(m2 - m1 * m1, 1e-12);
+    const var_c = @max(@reduce(.Add, s2) / 32.0, 1e-12);
     const sigma = @sqrt(var_c);
-    const m3 = @reduce(.Add, s3) / 32.0;
-    const m4 = @reduce(.Add, s4) / 32.0;
-
-    const c3 = m3 - 3.0 * m1 * var_c - m1 * m1 * m1;
-    const c4 = m4 - 4.0 * m1 * m3 + 6.0 * m1 * m1 * m2 - 3.0 * m1 * m1 * m1 * m1 - 3.0 * var_c * var_c;
+    const c3 = @reduce(.Add, s3) / 32.0;
+    const c4 = @reduce(.Add, s4) / 32.0 - 3.0 * var_c * var_c;
 
     const gamma3 = c3 / (sigma * var_c);
     const gamma4 = c4 / (var_c * var_c);
@@ -120,11 +127,20 @@ pub inline fn pmmScaleBlock32_q4(xs: *const [32]f32, amax: f32) f32 {
 
     const h2_denom = c4 + 2.0 * var_c * var_c;
     const h2 = if (h2_denom > 1e-12) -c3 / h2_denom else 0.0;
-    const theta_shift = m1 + h2 * var_c;
+    const theta_shift = mu + h2 * var_c;
     const eta = @abs(theta_shift) / sigma;
-    const asym_penalty = std.math.clamp(0.035 * eta, 0.0, 0.05);
+    return .{ .g2 = g2, .eta = eta };
+}
 
-    const factor: f32 = std.math.clamp(0.935 + 0.035 * g2 - asym_penalty, 0.88, 0.98);
+/// PMM (Polynomial Maximization Method) scale estimation for 4-bit block quantization.
+/// Evaluates sample moments (m1..m4) and Kunchenko's non-Gaussian variance reduction
+/// factor g2 = 1 - gamma3^2 / (2 + gamma4) with asymmetric shift \hat{\theta} = m1 + h2 * (m2c - c2)
+/// where h2 = -c3 / (c4 + 2*c2^2), adapting the clipping boundary to skewed activation distributions.
+pub inline fn pmmScaleBlock32_q4(xs: *const [32]f32, amax: f32) f32 {
+    if (!(amax > 1e-12) or !std.math.isFinite(amax)) return 0;
+    const st = pmmStats(xs, amax);
+    const asym_penalty = std.math.clamp(0.035 * st.eta, 0.0, 0.05);
+    const factor: f32 = std.math.clamp(0.935 + 0.035 * st.g2 - asym_penalty, 0.88, 0.98);
     return amax * factor;
 }
 
@@ -133,43 +149,17 @@ pub inline fn pmmScaleBlock32_q4(xs: *const [32]f32, amax: f32) f32 {
 /// to sample variance, kurtosis, and asymmetric shift prevents single outliers
 /// from compressing all inner representations.
 pub inline fn pmmScaleBlock32_q2(xs: *const [32]f32, amax: f32) f32 {
-    if (amax <= 1e-12) return 0;
-
-    var s1: V8f = @splat(0);
-    var s2: V8f = @splat(0);
-    var s3: V8f = @splat(0);
-    var s4: V8f = @splat(0);
-    inline for (0..4) |j| {
-        const v = @as(V8f, xs[j * 8 ..][0..8].*);
-        s1 += v;
-        const v2 = v * v;
-        s2 += v2;
-        s3 += v2 * v;
-        s4 += v2 * v2;
-    }
-    const m1 = @reduce(.Add, s1) / 32.0;
-    const m2 = @reduce(.Add, s2) / 32.0;
-    const var_c = @max(m2 - m1 * m1, 1e-12);
-    const sigma = @sqrt(var_c);
-    const m3 = @reduce(.Add, s3) / 32.0;
-    const m4 = @reduce(.Add, s4) / 32.0;
-
-    const c3 = m3 - 3.0 * m1 * var_c - m1 * m1 * m1;
-    const c4 = m4 - 4.0 * m1 * m3 + 6.0 * m1 * m1 * m2 - 3.0 * m1 * m1 * m1 * m1 - 3.0 * var_c * var_c;
-
-    const gamma3 = c3 / (sigma * var_c);
-    const gamma4 = c4 / (var_c * var_c);
-    const denom = 2.0 + gamma4;
-    const g2 = if (denom > 1e-4) std.math.clamp(1.0 - (gamma3 * gamma3) / denom, 0.1, 1.0) else 1.0;
-
-    const h2_denom = c4 + 2.0 * var_c * var_c;
-    const h2 = if (h2_denom > 1e-12) -c3 / h2_denom else 0.0;
-    const theta_shift = m1 + h2 * var_c;
-    const eta = @abs(theta_shift) / sigma;
-    const asym_penalty = std.math.clamp(0.05 * eta, 0.0, 0.07);
-
-    const factor: f32 = std.math.clamp(0.830 + 0.050 * g2 - asym_penalty, 0.75, 0.92);
+    if (!(amax > 1e-12) or !std.math.isFinite(amax)) return 0;
+    const st = pmmStats(xs, amax);
+    const asym_penalty = std.math.clamp(0.05 * st.eta, 0.0, 0.07);
+    const factor: f32 = std.math.clamp(0.830 + 0.050 * st.g2 - asym_penalty, 0.75, 0.92);
     return amax * factor;
+}
+
+inline fn safeClampRound(v: V8f, lo: f32, hi: f32) V8i32 {
+    const clean = @select(f32, v == v, v, @as(V8f, @splat(0)));
+    const clamped = @min(@max(clean, @as(V8f, @splat(lo))), @as(V8f, @splat(hi)));
+    return @intFromFloat(@round(clamped));
 }
 
 /// Quantize one 32-value block: max-abs i8 values written with stride
@@ -178,18 +168,23 @@ pub inline fn quantBlock32(xs: *const [32]f32, vals: [*]u8, stride: usize, sc: *
     var amax: V8f = @splat(0);
     inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
     const m_raw = @reduce(.Max, amax);
-    if (m_raw == 0) {
+    if (!(m_raw > 1e-12) or !std.math.isFinite(m_raw)) {
         inline for (0..32) |i| vals[i * stride] = 0;
         sc.* = 0;
         return;
     }
-    const m = m_raw * 0.996;
-    const id: V8f = @splat(127.0 / m);
+    const m = @min(m_raw * 0.996, 65504.0 * 127.0);
+    const inv = 127.0 / m;
+    if (!std.math.isFinite(inv)) {
+        inline for (0..32) |i| vals[i * stride] = 0;
+        sc.* = 0;
+        return;
+    }
+    const id: V8f = @splat(inv);
     sc.* = @floatCast(m / 127.0);
     inline for (0..4) |j| {
         const v = @as(V8f, xs[j * 8 ..][0..8].*) * id;
-        const q: V8i32 = @intFromFloat(@round(v));
-        const qc = @min(@max(q, @as(V8i32, @splat(-127))), @as(V8i32, @splat(127)));
+        const qc = safeClampRound(v, -127.0, 127.0);
         const qb: @Vector(8, i8) = @intCast(qc);
         inline for (0..8) |i| vals[(j * 8 + i) * stride] = @bitCast(qb[i]);
     }
@@ -202,18 +197,23 @@ pub inline fn quantBlock32_q4(xs: *const [32]f32, q4: *[32]u8, sc: *align(1) f16
     var amax: V8f = @splat(0);
     inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
     const m_raw = @reduce(.Max, amax);
-    if (m_raw == 0) {
+    if (!(m_raw > 1e-12) or !std.math.isFinite(m_raw)) {
         @memset(q4, 0);
         sc.* = 0;
         return;
     }
-    const m = pmmScaleBlock32_q4(xs, m_raw);
+    const m_pmm = pmmScaleBlock32_q4(xs, m_raw);
+    if (!(m_pmm > 1e-12) or !std.math.isFinite(m_pmm)) {
+        @memset(q4, 0);
+        sc.* = 0;
+        return;
+    }
+    const m = @min(m_pmm, 65504.0 * 7.0);
     const id: V8f = @splat(7.0 / m);
     sc.* = @floatCast(m / 7.0);
     inline for (0..4) |j| {
         const v = @as(V8f, xs[j * 8 ..][0..8].*) * id;
-        const q: V8i32 = @intFromFloat(@round(v));
-        const qc = @min(@max(q, @as(V8i32, @splat(-7))), @as(V8i32, @splat(7)));
+        const qc = safeClampRound(v, -7.0, 7.0);
         const qb: @Vector(8, i8) = @intCast(qc);
         const qu: [8]u8 = @as(@Vector(8, u8), @bitCast(qb)) & @as(@Vector(8, u8), @splat(0x0F));
         q4[j * 8 ..][0..8].* = qu;
@@ -227,20 +227,25 @@ pub inline fn quantBlock32_q2(xs: *const [32]f32, q2: *[32]u8, sc: *align(1) f16
     var amax: V8f = @splat(0);
     inline for (0..4) |j| amax = @max(amax, @abs(@as(V8f, xs[j * 8 ..][0..8].*)));
     const m_raw = @reduce(.Max, amax);
-    if (m_raw == 0) {
+    if (!(m_raw > 1e-12) or !std.math.isFinite(m_raw)) {
         @memset(q2, 1);
         sc.* = 0;
         return;
     }
-    const m = pmmScaleBlock32_q2(xs, m_raw);
+    const m_pmm = pmmScaleBlock32_q2(xs, m_raw);
+    if (!(m_pmm > 1e-12) or !std.math.isFinite(m_pmm)) {
+        @memset(q2, 1);
+        sc.* = 0;
+        return;
+    }
+    const m = @min(m_pmm, 65504.0 * 3.0);
     const s = m / 3.0;
     sc.* = @floatCast(s);
     const id: V8f = @splat(1.0 / s);
     inline for (0..4) |j| {
         const v = @as(V8f, xs[j * 8 ..][0..8].*) * id;
-        const mapped = @round(v * @as(V8f, @splat(0.5)) + @as(V8f, @splat(1.5)));
-        const qi: V8i32 = @intFromFloat(mapped);
-        const qc = @min(@max(qi, @as(V8i32, @splat(0))), @as(V8i32, @splat(3)));
+        const mapped = v * @as(V8f, @splat(0.5)) + @as(V8f, @splat(1.5));
+        const qc = safeClampRound(mapped, 0.0, 3.0);
         const qb: @Vector(8, u8) = @intCast(qc);
         q2[j * 8 ..][0..8].* = qb;
     }
@@ -284,6 +289,8 @@ pub fn attendBlockChunk(
     tile_end: usize,
     partial_stats: ?*PartialStats,
 ) void {
+    std.debug.assert(hd > 0 and hd <= max_head_dim and hd % 8 == 0);
+    if (CACHE != .f16) std.debug.assert(hd % 32 == 0);
     const k_tile_bytes: usize = switch (CACHE) {
         .f16 => hd * 32,
         .q8_0 => hd * 17,
@@ -309,10 +316,12 @@ pub fn attendBlockChunk(
     }
     const ntiles = (maxnp + kv_tile - 1) / kv_tile;
 
+    std.debug.assert(window == 0 or w_tiles > 0);
     const j_start = @max(minlo / kv_tile, tile_start);
     const j_end = @min(ntiles, tile_end);
 
-    for (j_start..j_end) |j| {
+    if (j_start < j_end) {
+        for (j_start..j_end) |j| {
         const tile_idx = if (window > 0) j % w_tiles else j;
         const tile = kt + tile_idx * k_tile_bytes;
         if (j + 1 < j_end) {
@@ -490,7 +499,7 @@ pub fn attendBlockChunk(
                     sv = @select(f32, visible, sv, @as(V16f, @splat(-std.math.inf(f32))));
                 }
                 const tmax = @reduce(.Max, sv);
-                if (tmax == -std.math.inf(f32) or (m[i] != -std.math.inf(f32) and m[i] - tmax > 13.0)) {
+                if (tmax == -std.math.inf(f32) or (m[i] != -std.math.inf(f32) and m[i] - tmax > 25.0)) {
                     p[i] = @splat(0);
                 } else {
                     has_active_p = true;
@@ -722,6 +731,7 @@ pub fn attendBlockChunk(
             },
         }
     }
+    }
     if (partial_stats) |ps| {
         inline for (0..NQ) |i| {
             ps.m[i] = m[i];
@@ -756,6 +766,7 @@ pub fn reduceFlashDecoding(
     q_dim: usize,
     n_chunks: usize,
 ) void {
+    std.debug.assert(n_chunks <= max_flash_chunks and head_dim % 8 == 0);
     const hd = head_dim;
     for (0..n_heads) |h| {
         var max_m: f32 = -std.math.inf(f32);
@@ -1733,6 +1744,7 @@ pub fn mlaSplitKv(
 ) void {
     const dc = params.kv_lora_rank;
     const dr = params.qk_rope_head_dim;
+    std.debug.assert(raw_kv.len >= dc + dr and c_kv.len >= dc and k_rope.len >= dr);
     @memcpy(c_kv[0..dc], raw_kv[0..dc]);
     @memcpy(k_rope[0..dr], raw_kv[dc .. dc + dr]);
 }
@@ -1745,6 +1757,7 @@ pub fn mlaScore(
     q_rope: []const f32,
     k_rope: []const f32,
 ) f32 {
+    std.debug.assert(q_nope.len == k_nope.len and q_rope.len == k_rope.len);
     var score: f32 = 0.0;
     var i: usize = 0;
     while (i + 8 <= q_nope.len) : (i += 8) {
@@ -1796,4 +1809,87 @@ test "DeepSeek MLA split and score computation" {
     // <0.5, 17..24> = 0.5 * 164 = 82.0
     // Total = 136 + 82 = 218.0
     try std.testing.expectApproxEqAbs(@as(f32, 218.0), s, 1e-4);
+}
+
+test "quantBlock32* handles tiny, subnormal, overflow, NaN, and Inf safely" {
+    const cases = [_]f32{ 0.0, 1e-15, 1e-40, 1e10, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) };
+    for (cases) |val| {
+        var xs: [32]f32 = @splat(0.0);
+        xs[0] = val;
+        if (std.math.isNan(val)) xs[1] = 1.0;
+
+        var q8: [32]u8 = undefined;
+        var sc8: f16 = undefined;
+        quantBlock32(&xs, &q8, 1, &sc8);
+        try std.testing.expect(std.math.isFinite(@as(f32, sc8)));
+
+        var q4: [32]u8 = undefined;
+        var sc4: f16 = undefined;
+        quantBlock32_q4(&xs, &q4, &sc4);
+        try std.testing.expect(std.math.isFinite(@as(f32, sc4)));
+        for (q4) |b| try std.testing.expect(b <= 15);
+
+        var q2: [32]u8 = undefined;
+        var sc2: f16 = undefined;
+        quantBlock32_q2(&xs, &q2, &sc2);
+        try std.testing.expect(std.math.isFinite(@as(f32, sc2)));
+        for (q2) |b| try std.testing.expect(b <= 3);
+    }
+}
+
+test "attendBlockChunk handles tile_start > ntiles without underflow" {
+    const hd: usize = 32;
+    var q_buf: [hd]f32 = @splat(1.0);
+    var out_buf: [hd]f32 = @splat(42.0);
+    var dummy_kv: [64]u8 = @splat(0);
+    var ps: PartialStats = undefined;
+
+    attendBlockChunk(
+        1,
+        .f16,
+        hd,
+        &dummy_kv,
+        &dummy_kv,
+        .{&q_buf},
+        .{0},
+        .{20}, // ntiles = 2
+        .{&out_buf},
+        1.0,
+        0,
+        0,
+        4, // tile_start > ntiles
+        6,
+        &ps,
+    );
+
+    try std.testing.expectEqual(-std.math.inf(f32), ps.m[0]);
+    try std.testing.expectEqual(@as(f32, 0.0), ps.l[0]);
+    for (out_buf) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
+}
+
+test "PMM scale invariance across 1e-5..1e10 and fwhtSimd n=4" {
+    var base_xs: [32]f32 = undefined;
+    for (0..31) |i| base_xs[i] = @as(f32, @floatFromInt(i % 5)) * 0.2 - 0.2;
+    base_xs[31] = 6.0;
+
+    const r4_base = pmmScaleBlock32_q4(&base_xs, 6.0) / 6.0;
+    const r2_base = pmmScaleBlock32_q2(&base_xs, 6.0) / 6.0;
+
+    for ([_]f32{ 1e-5, 1e6, 1e10 }) |mult| {
+        var scaled: [32]f32 = undefined;
+        for (base_xs, 0..) |v, i| scaled[i] = v * mult;
+        const amax = 6.0 * mult;
+        const s4 = pmmScaleBlock32_q4(&scaled, amax);
+        const s2 = pmmScaleBlock32_q2(&scaled, amax);
+        try std.testing.expect(std.math.isFinite(s4));
+        try std.testing.expect(std.math.isFinite(s2));
+        try std.testing.expectApproxEqAbs(r4_base, s4 / amax, 1e-4);
+        try std.testing.expectApproxEqAbs(r2_base, s2 / amax, 1e-4);
+    }
+
+    var v4 = [_]f32{ 1.0, -2.0, 3.0, -4.0 };
+    fwhtSimd(&v4);
+    var norm2: f32 = 0;
+    for (v4) |x| norm2 += x * x;
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), norm2, 1e-4);
 }

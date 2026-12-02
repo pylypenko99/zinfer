@@ -69,6 +69,7 @@ pub fn mapFileReadOnly(handle: std.Io.File.Handle, size: usize) ![]align(std.hea
 }
 
 pub fn unmapFile(slice: []align(std.heap.page_size_min) const u8) void {
+    if (slice.len == 0) return;
     if (is_windows) {
         _ = win.UnmapViewOfFile(slice.ptr);
     } else {
@@ -77,6 +78,7 @@ pub fn unmapFile(slice: []align(std.heap.page_size_min) const u8) void {
 }
 
 pub fn allocAnonymous(len: usize) ![]align(std.heap.page_size_min) u8 {
+    if (len == 0) return &.{};
     if (is_windows) {
         // 0x1000 = MEM_COMMIT, 0x2000 = MEM_RESERVE, 0x04 = PAGE_READWRITE
         const ptr = win.VirtualAlloc(null, len, 0x1000 | 0x2000, 0x04) orelse return error.OutOfMemory;
@@ -84,12 +86,13 @@ pub fn allocAnonymous(len: usize) ![]align(std.heap.page_size_min) u8 {
         return byte_ptr[0..len];
     } else {
         const region = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        posix.madvise(region.ptr, len, posix.MADV.HUGEPAGE) catch {};
+        if (@hasDecl(posix.MADV, "HUGEPAGE")) posix.madvise(region.ptr, len, posix.MADV.HUGEPAGE) catch {};
         return region;
     }
 }
 
 pub fn freeAnonymous(slice: []align(std.heap.page_size_min) u8) void {
+    if (slice.len == 0) return;
     if (is_windows) {
         // 0x8000 = MEM_RELEASE
         _ = win.VirtualFree(slice.ptr, 0, 0x8000);

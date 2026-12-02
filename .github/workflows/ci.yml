@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Build & Test
@@ -16,18 +19,26 @@ jobs:
 
       - name: Install Zig 0.17.1
         run: |
-          curl -sSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
+          curl -fsSL "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" -o /tmp/zig.tar.xz
           tar -xf /tmp/zig.tar.xz -C /tmp
           echo "/tmp/zig-x86_64-linux-0.17.1" >> $GITHUB_PATH
 
       - name: Verify Zig version
         run: zig version
 
-      - name: Build zinfer (ReleaseFast)
-        run: zig build -Doptimize=ReleaseFast
+      - name: Build zinfer (fast, native)
+        run: zig build -Doptimize=fast
+
+      - name: Build zinfer (fast, baseline)
+        run: zig build -Doptimize=fast -Dcpu=baseline
+
+      - name: Build zinfer (fast, AVX-512)
+        run: zig build -Doptimize=fast -Dcpu=x86_64_v4
 
       - name: Cross-compile for Windows (x86_64-windows AVX2)
-        run: zig build -Dtarget=x86_64-windows -Doptimize=ReleaseFast -Dcpu=x86_64_v3
+        run: zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
       - name: Run Test Suite
-        run: zig test -OReleaseSafe -mcpu=native src/tests.zig
+        run: |
+          zig build test
+          zig test -Osafe -mcpu=native src/tests.zig
