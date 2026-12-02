@@ -24,7 +24,8 @@ pub inline fn expV(x_in: V8f) V8f {
     y = @mulAdd(V8f, y, x2, x + @as(V8f, @splat(1.0)));
     const n: @Vector(8, i32) = @intFromFloat(fx);
     const p2: V8f = @bitCast((n + @as(@Vector(8, i32), @splat(127))) << @splat(23));
-    return @select(f32, x_in < @as(V8f, @splat(-88.0)), @as(V8f, @splat(0.0)), y * p2);
+    const res = @select(f32, x_in < @as(V8f, @splat(-88.0)), @as(V8f, @splat(0.0)), y * p2);
+    return @select(f32, x_in != x_in, x_in, res);
 }
 
 /// Computes SiLU(gate) * up = gate / (1 + exp(-gate)) * up in 8 SIMD lanes.
@@ -36,12 +37,10 @@ pub inline fn siluMulV(gv: V8f, uv: V8f) V8f {
 /// GELU-gated FFN (Gemma): gelu(g) * u using tanh approximation.
 /// Evaluates x * sigmoid(2 * sqrt(2/pi) * (x + 0.044715 x^3)).
 pub inline fn geluMulV(x: V8f, uv: V8f) V8f {
-    const H = @Vector(8, f16);
     const k0: V8f = @splat(2 * 0.79788456080286535587989211986876);
     const k1: V8f = @splat(0.044715);
     const one: V8f = @splat(1);
-    const xh: V8f = @floatCast(@as(H, @floatCast(x)));
-    const gl: V8f = @floatCast(@as(H, @floatCast(xh / (one + expV(-k0 * xh * (one + k1 * xh * xh))))));
+    const gl: V8f = x / (one + expV(-k0 * x * (one + k1 * x * x)));
     const y = @select(f32, x <= @as(V8f, @splat(-10)), @as(V8f, @splat(0)), @select(f32, x >= @as(V8f, @splat(10)), x, gl));
     return y * uv;
 }
@@ -54,7 +53,9 @@ pub fn silu_mul(out: []f32, g: []const f32, u: []const f32) void {
         const uv: V8f = u[i..][0..8].*;
         out[i..][0..8].* = siluMulV(gv, uv);
     }
-    while (i < out.len) : (i += 1) out[i] = g[i] / (1 + @exp(-g[i])) * u[i];
+    while (i < out.len) : (i += 1) {
+        out[i] = if (g[i] < -88.0) 0.0 else g[i] / (1 + @exp(-g[i])) * u[i];
+    }
 }
 
 /// Computes GELU-gated elementwise product: out = gelu(g) * u
@@ -69,18 +70,20 @@ pub fn gelu_mul(out: []f32, g: []const f32, u: []const f32) void {
     }
     while (i < out.len) : (i += 1) {
         const x = g[i];
-        const xh: f32 = @as(f16, @floatCast(x));
-        const gl: f32 = @as(f16, @floatCast(xh / (1 + @exp(-k0[0] * xh * (1 + k1[0] * xh * xh)))));
+        const gl = x / (1 + @exp(-k0[0] * x * (1 + k1[0] * x * x)));
         out[i] = (if (x <= -10) 0 else if (x >= 10) x else gl) * u[i];
     }
 }
 
-/// MoE top-K routing: selects the top-K expert indices from router logits,
-/// applies numerical softmax over selected logits, and normalizes by `weights_scale`.
-pub fn routeTopK(
+/// MoE top-K routing: selects top-K expert indices and computes weights.
+/// When `norm_topk` is true (Mixtral), softmax is over the selected top-K logits
+/// (normalized to `weights_scale`). When false (Qwen2-MoE, DeepSeek2), softmax
+/// is over all expert logits first, then top-K probabilities are selected unnormalized.
+pub fn routeTopKWithMode(
     logits: []const f32,
     k_exp: usize,
     weights_scale: f32,
+    norm_topk: bool,
     out_indices: []usize,
     out_weights: []f32,
 ) void {
@@ -108,23 +111,44 @@ pub fn routeTopK(
         }
     }
 
-    var max_l: f32 = out_weights[0];
-    for (out_weights[1..k_exp]) |v| max_l = @max(max_l, v);
+    const max_l: f32 = out_weights[0];
     if (!std.math.isFinite(max_l)) {
         const u = weights_scale / @as(f32, @floatFromInt(k_exp));
         for (0..k_exp) |j| out_weights[j] = u;
         return;
     }
     var sum_exp: f32 = 0;
-    for (0..k_exp) |j| {
-        const ev = @exp(out_weights[j] - max_l);
-        out_weights[j] = ev;
-        sum_exp += ev;
+    if (norm_topk) {
+        for (0..k_exp) |j| {
+            const ev = @exp(out_weights[j] - max_l);
+            out_weights[j] = ev;
+            sum_exp += ev;
+        }
+    } else {
+        for (logits) |raw_v| {
+            if (!std.math.isNan(raw_v) and raw_v > -std.math.inf(f32)) {
+                sum_exp += @exp(raw_v - max_l);
+            }
+        }
+        for (0..k_exp) |j| {
+            out_weights[j] = @exp(out_weights[j] - max_l);
+        }
     }
     const inv_sum = (1.0 / sum_exp) * weights_scale;
     for (0..k_exp) |j| {
         out_weights[j] *= inv_sum;
     }
+}
+
+/// MoE top-K routing with top-K softmax renormalization (Mixtral default).
+pub fn routeTopK(
+    logits: []const f32,
+    k_exp: usize,
+    weights_scale: f32,
+    out_indices: []usize,
+    out_weights: []f32,
+) void {
+    routeTopKWithMode(logits, k_exp, weights_scale, true, out_indices, out_weights);
 }
 
 // --------------------------------------------------------------------------
@@ -210,4 +234,20 @@ test "siluMulV clamps extreme negative inputs and routeTopK handles NaN/-inf" {
     routeTopK(&inf_logits, 2, 1.0, &top_idx, &top_val);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), top_val[0], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), top_val[1], 1e-6);
+
+    // norm_topk = false (Qwen2-MoE / DeepSeek2): softmax over all logits without renormalizing
+    const all_logits = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    routeTopKWithMode(&all_logits, 2, 1.0, false, &top_idx, &top_val);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), top_val[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), top_val[1], 1e-6);
+
+    // silu_mul scalar tail handles -inf without NaN and expV preserves NaN
+    var g_tail = [_]f32{ 1.0, 0.0, -std.math.inf(f32) };
+    var u_tail = [_]f32{ 2.0, 3.0, 4.0 };
+    var out_tail: [3]f32 = undefined;
+    silu_mul(&out_tail, &g_tail, &u_tail);
+    try std.testing.expectEqual(@as(f32, 0.0), out_tail[2]);
+
+    const nan_v: V8f = .{ std.math.nan(f32), 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expect(std.math.isNan(expV(nan_v)[0]));
 }

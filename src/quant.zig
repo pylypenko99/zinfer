@@ -9,22 +9,20 @@ const builtin = @import("builtin");
 const GgmlType = @import("gguf.zig").GgmlType;
 
 pub const has_avx2 = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
-pub const has_vnni = has_avx2 and
-    builtin.os.tag != .windows and
-    builtin.zig_backend == .stage2_llvm and
+pub const has_avx2_llvm = has_avx2 and builtin.zig_backend == .stage2_llvm;
+const intr_cc: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .{ .x86_64_vectorcall = .{} } else .c;
+pub const has_vnni = has_avx2_llvm and
     (std.Target.x86.featureSetHas(builtin.cpu.features, .avxvnni) or
         (std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vnni) and
             std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vl)));
 /// 32 vector registers (EVEX ymm16-31): room for wider token groups.
 pub const has_avx512vl = has_avx2 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx512vl);
 
-// LLVM lowers the portable vector expressions below to vpmaddubsw / vpmaddwd on AVX2.
-
 /// VNNI dot-product step: acc += unsigned bytes of `u` x signed bytes of `s`,
 /// four bytes per i32 lane (vpdpbusd). Bit-exact versus maddubs+maddwd(ones16).
-inline fn dpbusd(acc: V8i32, u: V32u8, s: V32i8) V8i32 {
+pub inline fn dpbusd(acc: V8i32, u: V32u8, s: V32i8) V8i32 {
     const intr = struct {
-        extern fn @"llvm.x86.avx512.vpdpbusd.256"(V8i32, V32i8, V32i8) V8i32;
+        extern fn @"llvm.x86.avx512.vpdpbusd.256"(V8i32, V32i8, V32i8) callconv(intr_cc) V8i32;
     };
     return intr.@"llvm.x86.avx512.vpdpbusd.256"(acc, @bitCast(u), s);
 }
@@ -100,6 +98,12 @@ const odd8 = evenOdd(8, true);
 
 /// u8 x i8 -> pairwise-summed i16 with saturation (vpmaddubsw).
 pub inline fn maddubs(a: V32u8, b: V32i8) V16i16 {
+    if (has_avx2_llvm) {
+        const intr = struct {
+            extern fn @"llvm.x86.avx2.pmadd.ub.sw"(V32u8, V32i8) callconv(intr_cc) V16i16;
+        };
+        return intr.@"llvm.x86.avx2.pmadd.ub.sw"(a, b);
+    }
     const ae: @Vector(16, i32) = @shuffle(u8, a, undefined, even16);
     const ao: @Vector(16, i32) = @shuffle(u8, a, undefined, odd16);
     const be: @Vector(16, i32) = @shuffle(i8, b, undefined, even16);
@@ -110,6 +114,12 @@ pub inline fn maddubs(a: V32u8, b: V32i8) V16i16 {
 
 /// i16 x i16 -> pairwise-summed i32 (vpmaddwd).
 pub inline fn maddwd(a: V16i16, b: V16i16) V8i32 {
+    if (has_avx2_llvm) {
+        const intr = struct {
+            extern fn @"llvm.x86.avx2.pmadd.wd"(V16i16, V16i16) callconv(intr_cc) V8i32;
+        };
+        return intr.@"llvm.x86.avx2.pmadd.wd"(a, b);
+    }
     const ae: V8i32 = @shuffle(i16, a, undefined, even8);
     const ao: V8i32 = @shuffle(i16, a, undefined, odd8);
     const be: V8i32 = @shuffle(i16, b, undefined, even8);
@@ -160,7 +170,7 @@ pub inline fn scalesK4(s: *const [12]u8) [16]u8 {
 // ---------------------------------------------------------------------------
 // Activation quantization
 
-inline fn safeQuant8(v: V8f, id: V8f) V8i32 {
+pub inline fn safeQuant8(v: V8f, id: V8f) V8i32 {
     const clean = @select(f32, v == v, v, @as(V8f, @splat(0)));
     const scaled = @min(@max(clean * id, @as(V8f, @splat(-127.0))), @as(V8f, @splat(127.0)));
     return @intFromFloat(@round(scaled));
@@ -234,22 +244,34 @@ pub fn quantizeQ8B(x: []const f32, out: []Q8B) void {
 
 const dup16: [16]i32 = .{ 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7 };
 
-/// 256 unpacked unsigned weights plus one i16 scale vector per 32 values.
+/// 256 unpacked unsigned weights plus one scale vector per 32 values.
 const Unpacked = struct {
     q: [8]V32u8 align(32),
-    s: [8]V16i16 align(32),
+    s: if (has_vnni) [8]V8i32 else [8]V16i16 align(32),
+
+    inline fn setSplat(u: *Unpacked, comptime idx: usize, v: i16) void {
+        if (has_vnni) {
+            u.s[idx] = @splat(@as(i32, v));
+        } else {
+            u.s[idx] = @splat(v);
+        }
+    }
+
+    inline fn setPair(u: *Unpacked, comptime idx: usize, scv: V16i16) void {
+        if (has_vnni) {
+            const sv: V8i16 = @shuffle(i16, scv, undefined, [8]i32{ 2 * idx, 2 * idx, 2 * idx, 2 * idx, 2 * idx + 1, 2 * idx + 1, 2 * idx + 1, 2 * idx + 1 });
+            u.s[idx] = @intCast(sv);
+        } else {
+            u.s[idx] = scalePair(scv, idx);
+        }
+    }
 
     /// Integer dot of the unpacked block with one activation block.
     inline fn dot(u: *const Unpacked, y: *const Q8K) V8i32 {
         if (has_vnni) {
-            // vpdpbusd covers bytes 4i..4i+3 per lane; u.s[j] holds the chunk
-            // scale in lanes 0..7 (K45 splat) or 0/8 (Q6_K pair), so lanes
-            // 0..3 and 4..7 both pick the right scale.
             var a: V8i32 = @splat(0);
             inline for (0..8) |j| {
-                const sv: V8i16 = @shuffle(i16, u.s[j], undefined, [8]i32{ 0, 0, 0, 0, 8, 8, 8, 8 });
-                const s: V8i32 = @intCast(sv);
-                a += dpbusd(@splat(0), u.q[j], y.qs[j * 32 ..][0..32].*) * s;
+                a += dpbusd(@splat(0), u.q[j], y.qs[j * 32 ..][0..32].*) * u.s[j];
             }
             return a;
         }
@@ -273,8 +295,8 @@ inline fn unpackK45(comptime is5: bool, x: anytype, sm: *const [16]u8, u: *Unpac
         }
         u.q[2 * j] = lo;
         u.q[2 * j + 1] = hi;
-        u.s[2 * j] = @splat(@as(i16, sm[2 * j]));
-        u.s[2 * j + 1] = @splat(@as(i16, sm[2 * j + 1]));
+        u.setSplat(2 * j, @as(i16, sm[2 * j]));
+        u.setSplat(2 * j + 1, @as(i16, sm[2 * j + 1]));
     }
 }
 
@@ -329,7 +351,7 @@ fn dotQ6K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usiz
             u.q[o + 1] = (lb & m4) | (((h >> @splat(2)) & m3) << @splat(4));
             u.q[o + 2] = (la >> @splat(4)) | (((h >> @splat(4)) & m3) << @splat(4));
             u.q[o + 3] = (lb >> @splat(4)) | ((h >> @splat(6)) << @splat(4));
-            inline for (0..4) |k| u.s[o + k] = scalePair(scv, o + k);
+            inline for (0..4) |k| u.setPair(o + k, scv);
         }
         const d = f16f(x.d);
         var t: usize = 0;
@@ -376,7 +398,7 @@ fn dotQ2K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usiz
                 const shift: u3 = @intCast(j * 2);
                 const idx = half * 4 + j;
                 u.q[idx] = (q_vec >> @splat(shift)) & m2;
-                u.s[idx] = scalePair(scv, idx);
+                u.setPair(idx, scv);
             }
         }
         const d = f16f(x.d);
@@ -412,7 +434,7 @@ fn dotQ3K(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8K, nb: usiz
                 const idx = half * 4 + j;
                 const m_bit: V32u8 = @splat(@as(u8, 1) << @intCast(idx));
                 u.q[idx] = ((q_vec >> @splat(shift)) & m2) | @select(u8, (hm & m_bit) != zero_v, four, zero_v);
-                u.s[idx] = scalePair(scv, idx);
+                u.setPair(idx, scv);
             }
         }
         const d = f16f(x.d);
@@ -490,7 +512,7 @@ fn dotLegacy(comptime t: GgmlType, comptime NT: usize, row: [*]const u8, acts: [
         const c = if (@hasField(B, "m")) f16f(x.m) else d * @as(f32, if (@hasField(B, "qh")) -16 else -8);
         inline for (0..NT) |k| {
             const y = &acts[k][i];
-            accf[k] += @as(V8f, @splat(d * y.d)) * toF(dot32(q, y.qs));
+            accf[k] = @mulAdd(V8f, @splat(d * y.d), toF(dot32(q, y.qs)), accf[k]);
             off[k] += c * y.s;
         }
     }
@@ -513,9 +535,9 @@ fn dotQ8_0(comptime NT: usize, row: [*]const u8, acts: [NT][*]const Q8B, nb: usi
             const yq: V32i8 = y.qs;
             const sy = @select(i8, neg, @as(V32i8, @splat(0)) -% yq, yq);
             if (has_vnni) {
-                accf[t] += @as(V8f, @splat(d * y.d)) * toF(dpbusd(@splat(0), ax, sy));
+                accf[t] = @mulAdd(V8f, @splat(d * y.d), toF(dpbusd(@splat(0), ax, sy)), accf[t]);
             } else {
-                accf[t] += @as(V8f, @splat(d * y.d)) * toF(maddwd(maddubs(ax, sy), ones16));
+                accf[t] = @mulAdd(V8f, @splat(d * y.d), toF(maddwd(maddubs(ax, sy), ones16)), accf[t]);
             }
         }
     }
@@ -529,7 +551,7 @@ fn dotF32N(comptime NT: usize, w: [*]align(1) const f32, acts: [NT][*]const f32,
     var i: usize = 0;
     while (i + 16 <= n) : (i += 16) {
         const wv: V16f = w[i..][0..16].*;
-        inline for (0..NT) |t| acc[t] += wv * @as(V16f, acts[t][i..][0..16].*);
+        inline for (0..NT) |t| acc[t] = @mulAdd(V16f, wv, @as(V16f, acts[t][i..][0..16].*), acc[t]);
     }
     var r: [NT]f32 = undefined;
     inline for (0..NT) |t| {
@@ -541,17 +563,13 @@ fn dotF32N(comptime NT: usize, w: [*]align(1) const f32, acts: [NT][*]const f32,
     return r;
 }
 
-pub fn dotF16(w: [*]align(1) const f16, a: [*]const f32, n: usize) f32 {
-    return dotF16N(1, w, .{a}, n)[0];
-}
-
 fn dotF16N(comptime NT: usize, w: [*]align(1) const f16, acts: [NT][*]const f32, n: usize) [NT]f32 {
     var acc: [NT]V16f = @splat(@splat(0));
     var i: usize = 0;
     while (i + 16 <= n) : (i += 16) {
         const h: @Vector(16, f16) = w[i..][0..16].*;
         const wv: V16f = @floatCast(h);
-        inline for (0..NT) |t| acc[t] += wv * @as(V16f, acts[t][i..][0..16].*);
+        inline for (0..NT) |t| acc[t] = @mulAdd(V16f, wv, @as(V16f, acts[t][i..][0..16].*), acc[t]);
     }
     var r: [NT]f32 = undefined;
     inline for (0..NT) |t| {
@@ -569,7 +587,7 @@ fn dotBF16N(comptime NT: usize, w: [*]align(1) const u16, acts: [NT][*]const f32
     while (i + 16 <= n) : (i += 16) {
         const h: @Vector(16, u32) = @as(@Vector(16, u16), w[i..][0..16].*);
         const wv: V16f = @bitCast(h << @splat(16));
-        inline for (0..NT) |t| acc[t] += wv * @as(V16f, acts[t][i..][0..16].*);
+        inline for (0..NT) |t| acc[t] = @mulAdd(V16f, wv, @as(V16f, acts[t][i..][0..16].*), acc[t]);
     }
     var r: [NT]f32 = undefined;
     inline for (0..NT) |t| {

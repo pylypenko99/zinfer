@@ -13,20 +13,10 @@ pub const V8i32 = @Vector(8, i32);
 pub inline fn fwhtSimd(x: []f32) void {
     const n = x.len;
     std.debug.assert(n > 0 and (n & (n - 1)) == 0);
-    var len: usize = 1;
-    while (len < n) : (len *= 2) {
-        if (len >= 8) {
-            var i: usize = 0;
-            while (i < n) : (i += 2 * len) {
-                var j: usize = 0;
-                while (j < len) : (j += 8) {
-                    const u: V8f = x[i + j ..][0..8].*;
-                    const v: V8f = x[i + len + j ..][0..8].*;
-                    x[i + j ..][0..8].* = u + v;
-                    x[i + len + j ..][0..8].* = u - v;
-                }
-            }
-        } else {
+    const norm_s = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
+    if (n < 8) {
+        var len: usize = 1;
+        while (len < n) : (len *= 2) {
             var i: usize = 0;
             while (i < n) : (i += 2 * len) {
                 for (0..len) |j| {
@@ -37,16 +27,46 @@ pub inline fn fwhtSimd(x: []f32) void {
                 }
             }
         }
-    }
-    const norm_s = 1.0 / @sqrt(@as(f32, @floatFromInt(n)));
-    if (n >= 8) {
-        const norm_v: V8f = @splat(norm_s);
-        var j: usize = 0;
-        while (j < n) : (j += 8) {
-            x[j..][0..8].* = @as(V8f, x[j..][0..8].*) * norm_v;
-        }
-    } else {
         for (x) |*v| v.* *= norm_s;
+        return;
+    }
+
+    const norm_v: V8f = @splat(norm_s);
+    const s1: V8f = .{ 1, -1, 1, -1, 1, -1, 1, -1 };
+    const s2: V8f = .{ 1, 1, -1, -1, 1, 1, -1, -1 };
+    const s4: V8f = .{ 1, 1, 1, 1, -1, -1, -1, -1 };
+    var idx: usize = 0;
+    while (idx < n) : (idx += 8) {
+        const u: V8f = x[idx..][0..8].*;
+        const e1 = @shuffle(f32, u, undefined, [8]i32{ 0, 0, 2, 2, 4, 4, 6, 6 });
+        const o1 = @shuffle(f32, u, undefined, [8]i32{ 1, 1, 3, 3, 5, 5, 7, 7 });
+        const t1 = @mulAdd(V8f, o1, s1, e1);
+        const e2 = @shuffle(f32, t1, undefined, [8]i32{ 0, 1, 0, 1, 4, 5, 4, 5 });
+        const o2 = @shuffle(f32, t1, undefined, [8]i32{ 2, 3, 2, 3, 6, 7, 6, 7 });
+        const t2 = @mulAdd(V8f, o2, s2, e2);
+        const e4 = @shuffle(f32, t2, undefined, [8]i32{ 0, 1, 2, 3, 0, 1, 2, 3 });
+        const o4 = @shuffle(f32, t2, undefined, [8]i32{ 4, 5, 6, 7, 4, 5, 6, 7 });
+        const t3 = @mulAdd(V8f, o4, s4, e4);
+        x[idx..][0..8].* = if (n == 8) t3 * norm_v else t3;
+    }
+    var len: usize = 8;
+    while (len < n) : (len *= 2) {
+        const last = (len * 2 == n);
+        var i: usize = 0;
+        while (i < n) : (i += 2 * len) {
+            var j: usize = 0;
+            while (j < len) : (j += 8) {
+                const u: V8f = x[i + j ..][0..8].*;
+                const v: V8f = x[i + len + j ..][0..8].*;
+                if (last) {
+                    x[i + j ..][0..8].* = (u + v) * norm_v;
+                    x[i + len + j ..][0..8].* = (u - v) * norm_v;
+                } else {
+                    x[i + j ..][0..8].* = u + v;
+                    x[i + len + j ..][0..8].* = u - v;
+                }
+            }
+        }
     }
 }
 
@@ -208,6 +228,81 @@ pub inline fn quantBlock32_q2(xs: *const [32]f32, q2: *[32]u8, sc: *align(1) f16
         const qc = safeClampRound(mapped, 0.0, 3.0);
         const qb: @Vector(8, u8) = @intCast(qc);
         q2[j * 8 ..][0..8].* = qb;
+    }
+}
+
+/// Pack one rotated Key vector at tile position `pl` (0..15) into a Q2_K K-cache tile.
+pub inline fn packQ2KTile(kt: [*]u8, kq: []const f32, hd: usize, pl: usize) void {
+    const byte_idx = pl % 4;
+    const shift: u3 = @intCast((pl / 4) * 2);
+    const mask = ~(@as(u8, 0x03) << shift);
+    var b: usize = 0;
+    while (b < hd / 32) : (b += 1) {
+        var q2_k: [32]u8 = undefined;
+        var sc_k: f16 = undefined;
+        quantBlock32_q2(kq[b * 32 ..][0..32], &q2_k, &sc_k);
+        const k_bp = kt + b * 160;
+        if (pl == 0) @memset(k_bp[0..128], 0);
+        @as(*align(1) f16, @ptrCast(k_bp + 128 + pl * 2)).* = sc_k;
+        inline for (0..32) |dp| {
+            k_bp[dp * 4 + byte_idx] = (k_bp[dp * 4 + byte_idx] & mask) | (q2_k[dp] << shift);
+        }
+    }
+}
+
+/// Pack one rotated Key vector at tile position `pl` (0..15) into a Q4 K-cache tile.
+pub inline fn packQ4KTile(kt: [*]u8, kq: []const f32, hd: usize, pl: usize) void {
+    var b: usize = 0;
+    while (b < hd / 32) : (b += 1) {
+        var q4_k: [32]u8 = undefined;
+        var sc_k: f16 = undefined;
+        quantBlock32_q4(kq[b * 32 ..][0..32], &q4_k, &sc_k);
+        const k_bp = kt + b * 288;
+        if (pl == 0) @memset(k_bp[0..256], 0);
+        @as(*align(1) f16, @ptrCast(k_bp + 256 + pl * 2)).* = sc_k;
+        if (pl < 8) {
+            inline for (0..32) |dp| k_bp[dp * 8 + pl] = (k_bp[dp * 8 + pl] & 0xF0) | q4_k[dp];
+        } else {
+            inline for (0..32) |dp| k_bp[dp * 8 + (pl - 8)] = (k_bp[dp * 8 + (pl - 8)] & 0x0F) | (q4_k[dp] << 4);
+        }
+    }
+}
+
+/// Pack one rotated Value vector at tile position `pl` (0..15) into a Q2 V-cache tile.
+pub inline fn packQ2VTile(vt: [*]u8, vq: []const f32, hd: usize, pl: usize) void {
+    var b: usize = 0;
+    while (b < hd / 32) : (b += 1) {
+        var q2_v: [32]u8 = undefined;
+        var sc_v: f16 = undefined;
+        quantBlock32_q2(vq[b * 32 ..][0..32], &q2_v, &sc_v);
+        @as(*align(1) f16, @ptrCast(vt + 4 * hd + b * 32 + pl * 2)).* = sc_v;
+        const v_dst = vt + pl * (hd / 4) + b * 8;
+        const d0: @Vector(8, u8) = q2_v[0..8].*;
+        const d1: @Vector(8, u8) = q2_v[8..16].*;
+        const d2: @Vector(8, u8) = q2_v[16..24].*;
+        const d3: @Vector(8, u8) = q2_v[24..32].*;
+        const v_packed: [8]u8 = d0 | (d1 << @as(@Vector(8, u8), @splat(2))) | (d2 << @as(@Vector(8, u8), @splat(4))) | (d3 << @as(@Vector(8, u8), @splat(6)));
+        @memcpy(v_dst[0..8], &v_packed);
+    }
+}
+
+/// Pack one rotated Value vector at tile position `pl` (0..15) into a Q4 V-cache tile.
+pub inline fn packQ4VTile(vt: [*]u8, vq: []const f32, hd: usize, pl: usize) void {
+    var b: usize = 0;
+    while (b < hd / 32) : (b += 1) {
+        var q4_v: [32]u8 = undefined;
+        var sc_v: f16 = undefined;
+        quantBlock32_q4(vq[b * 32 ..][0..32], &q4_v, &sc_v);
+        @as(*align(1) f16, @ptrCast(vt + 8 * hd + b * 32 + pl * 2)).* = sc_v;
+        const v_dst = vt + pl * (hd / 2) + b * 16;
+        const q_lo: @Vector(8, u8) = q4_v[0..8].*;
+        const q_hi: @Vector(8, u8) = q4_v[8..16].*;
+        const v0: [8]u8 = q_lo | (q_hi << @as(@Vector(8, u8), @splat(4)));
+        const q_lo2: @Vector(8, u8) = q4_v[16..24].*;
+        const q_hi2: @Vector(8, u8) = q4_v[24..32].*;
+        const v1: [8]u8 = q_lo2 | (q_hi2 << @as(@Vector(8, u8), @splat(4)));
+        @memcpy(v_dst[0..8], &v0);
+        @memcpy(v_dst[8..16], &v1);
     }
 }
 

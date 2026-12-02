@@ -53,6 +53,7 @@ const usage =
     \\  --server              run OpenAI / llama.cpp-compatible HTTP server
     \\  --host IP             server bind address (default 0.0.0.0; implies --server)
     \\  --port N              server port (default 8080; implies --server)
+    \\  --timeout N           server read timeout in seconds, 0 = none (default 30)
     \\  --stop TEXT           stop sequence (repeatable, max 8)
     \\  --json                enforce valid JSON object output (grammar-constrained decoding)
     \\  --json-any            enforce any valid JSON value output (object, array, primitive)
@@ -98,6 +99,7 @@ const Args = struct {
     server: bool = false,
     host: []const u8 = "0.0.0.0",
     port: u16 = 8080,
+    timeout_sec: u32 = 30,
     stop_seqs: [gen_mod.max_stop_seqs][]const u8 = undefined,
     n_stops: usize = 0,
     draft: usize = 0,
@@ -141,7 +143,9 @@ const ArgReader = struct {
 
     fn float(r: *ArgReader) f32 {
         const s = r.str();
-        return std.fmt.parseFloat(f32, s) catch fail("bad number '{s}'", .{s});
+        const v = std.fmt.parseFloat(f32, s) catch fail("bad number '{s}'", .{s});
+        if (!std.math.isFinite(v)) fail("non-finite number '{s}'", .{s});
+        return v;
     }
 };
 
@@ -177,29 +181,47 @@ fn parseArgs(argv: []const [:0]const u8) Args {
         } else if (r.is(&.{ "-b", "--batch" })) {
             a.batch = @max(1, r.uint());
         } else if (r.is(&.{"--temp"})) {
-            a.sampling.temp = r.float();
+            const v = r.float();
+            if (v < 0.0) fail("--temp must be >= 0", .{});
+            a.sampling.temp = v;
         } else if (r.is(&.{"--top-k"})) {
             a.sampling.top_k = r.uint();
         } else if (r.is(&.{"--top-p"})) {
-            a.sampling.top_p = r.float();
+            const v = r.float();
+            if (v <= 0.0 or v > 1.0) fail("--top-p must be in (0, 1]", .{});
+            a.sampling.top_p = v;
         } else if (r.is(&.{"--min-p"})) {
-            a.sampling.min_p = r.float();
+            const v = r.float();
+            if (v < 0.0 or v > 1.0) fail("--min-p must be in [0, 1]", .{});
+            a.sampling.min_p = v;
         } else if (r.is(&.{"--repeat-penalty"})) {
-            a.sampling.repeat_penalty = r.float();
+            const v = r.float();
+            if (v <= 0.0) fail("--repeat-penalty must be > 0", .{});
+            a.sampling.repeat_penalty = v;
         } else if (r.is(&.{"--dry-multiplier"})) {
-            a.sampling.dry_multiplier = r.float();
+            const v = r.float();
+            if (v < 0.0) fail("--dry-multiplier must be >= 0", .{});
+            a.sampling.dry_multiplier = v;
         } else if (r.is(&.{"--dry-base"})) {
-            a.sampling.dry_base = r.float();
+            const v = r.float();
+            if (v < 1.0) fail("--dry-base must be >= 1", .{});
+            a.sampling.dry_base = v;
         } else if (r.is(&.{"--dry-allowed-length"})) {
             a.sampling.dry_allowed_length = r.uint();
         } else if (r.is(&.{"--dry-range"})) {
             a.sampling.dry_range = r.uint();
         } else if (r.is(&.{ "--xtc-probability", "--xtc-p" })) {
-            a.sampling.xtc_probability = r.float();
+            const v = r.float();
+            if (v < 0.0 or v > 1.0) fail("--xtc-probability must be in [0, 1]", .{});
+            a.sampling.xtc_probability = v;
         } else if (r.is(&.{ "--xtc-threshold", "--xtc-t" })) {
-            a.sampling.xtc_threshold = r.float();
+            const v = r.float();
+            if (v <= 0.0 or v > 0.5) fail("--xtc-threshold must be in (0, 0.5]", .{});
+            a.sampling.xtc_threshold = v;
         } else if (r.is(&.{"--xtc-min-keep"})) {
-            a.sampling.xtc_min_keep = r.uint();
+            const v = r.uint();
+            if (v < 1) fail("--xtc-min-keep must be >= 1", .{});
+            a.sampling.xtc_min_keep = v;
         } else if (r.is(&.{"--seed"})) {
             a.sampling.seed = r.uint();
         } else if (r.is(&.{ "--draft", "--lookup" })) {
@@ -231,6 +253,8 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             const p = std.math.cast(u16, r.uint()) orelse fail("port out of range (1-65535)", .{});
             if (p == 0) fail("port out of range (1-65535)", .{});
             a.port = p;
+        } else if (r.is(&.{"--timeout"})) {
+            a.timeout_sec = std.math.cast(u32, r.uint()) orelse fail("--timeout out of range", .{});
         } else if (r.is(&.{"--no-prune"})) {
             a.load.prune_vocab = false;
         } else if (r.is(&.{"--no-repack"})) {
@@ -250,8 +274,9 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             } else fail("--cache expects f16, q8_0, q4_0, q2_0, or q2_k, got '{s}'", .{v});
         } else if (r.is(&.{"--bench"})) {
             var it = std.mem.splitScalar(u8, r.str(), ',');
-            const pp = std.fmt.parseInt(usize, it.next().?, 10) catch fail("--bench expects PP,TG", .{});
+            const pp = std.fmt.parseInt(usize, it.next() orelse "", 10) catch fail("--bench expects PP,TG", .{});
             const tg = std.fmt.parseInt(usize, it.next() orelse "", 10) catch fail("--bench expects PP,TG", .{});
+            if (it.next() != null) fail("--bench expects PP,TG", .{});
             a.bench = .{ pp, tg };
         } else if (r.is(&.{"--chat"})) {
             a.chat = true;
@@ -300,16 +325,27 @@ fn samplingParams(cli: SamplingArgs, f: *const gguf.File, default_seed: u64) sam
 const Out = struct {
     w: *std.Io.Writer,
     verbose: bool = false,
+    broken: bool = false,
     utf8: gen_mod.Utf8StreamBuf = .{},
 
     fn emitRaw(o: *Out, bytes: []const u8) !void {
+        if (o.broken) return;
         o.w.writeAll(bytes) catch |err| {
-            if (o.verbose and err != error.BrokenPipe) {
+            if (err == error.BrokenPipe) {
+                o.broken = true;
+                return;
+            }
+            if (o.verbose) {
                 std.debug.print("\n[warning: stdout write failed: {s}]\n", .{@errorName(err)});
             }
+            return;
         };
         o.w.flush() catch |err| {
-            if (o.verbose and err != error.BrokenPipe) {
+            if (err == error.BrokenPipe) {
+                o.broken = true;
+                return;
+            }
+            if (o.verbose) {
                 std.debug.print("\n[warning: stdout flush failed: {s}]\n", .{@errorName(err)});
             }
         };
@@ -335,6 +371,48 @@ fn winCtrlHandler(ctrl_type: u32) callconv(.winapi) i32 {
         return 1;
     }
     return 0;
+}
+
+fn installSignalHandler() void {
+    if (builtin.os.tag == .windows) {
+        platform.setupCtrlHandler(winCtrlHandler);
+    } else if (@hasDecl(std.posix, "sigaction") and @hasDecl(std.posix, "SIG")) {
+        var act: std.posix.Sigaction = std.mem.zeroes(std.posix.Sigaction);
+        act.handler = .{ .handler = sigHandler };
+        act.flags = 0;
+        std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    }
+}
+
+fn readChatLinePosix(in_buf: []u8) error{ StreamTooLong, Interrupted, ReadFailed }!?[]const u8 {
+    var len: usize = 0;
+    while (true) {
+        var b: [1]u8 = undefined;
+        const rc = std.posix.system.read(std.posix.STDIN_FILENO, &b, 1);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) {
+                    return if (len == 0) null else in_buf[0..len];
+                }
+                if (b[0] == '\n') return in_buf[0..len];
+                if (len >= in_buf.len) {
+                    while (true) {
+                        const drc = std.posix.system.read(std.posix.STDIN_FILENO, &b, 1);
+                        switch (std.posix.errno(drc)) {
+                            .SUCCESS => if (drc == 0 or b[0] == '\n') break,
+                            .INTR => return error.Interrupted,
+                            else => return error.ReadFailed,
+                        }
+                    }
+                    return error.StreamTooLong;
+                }
+                in_buf[len] = b[0];
+                len += 1;
+            },
+            .INTR => return error.Interrupted,
+            else => return error.ReadFailed,
+        }
+    }
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -388,6 +466,7 @@ pub fn main(init: std.process.Init) !void {
         if (dm.n_conv_layers > 0) fail("draft model must not have short-conv layers", .{});
         draft_st = model_mod.State.init(gpa, dm, pool, ctx, @min(args.batch, ctx), args.cache_type) catch |e| fail("failed to init draft state: {s}", .{@errorName(e)});
         draft_smp = try sampler_mod.Sampler.init(gpa, dm.cfg.vocab, sp);
+        for (nl_toks.items) |bt| draft_smp.?.addBreaker(bt);
         if (args.verbose) std.debug.print("draft: {s} (arch={s} layers={d} dim={d} vocab={d})\n", .{ std.fs.path.stem(dpath), @tagName(dm.cfg.arch), dm.cfg.n_layers, dm.cfg.dim, dm.cfg.vocab });
     }
 
@@ -415,7 +494,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(" ({d:.0} ms load)\n", .{@as(f64, @floatFromInt(timer.read())) / 1e6});
         const l0 = &model.layers[0];
         std.debug.print("layers: {d} attention + {d} short-conv | weights: ffn_up={s} ffn_down={s} output={s} layout={s}", .{
-            model.n_attn_layers,                                                                          model.n_conv_layers, @tagName(l0.ffnUp().typ), @tagName(l0.ffnDown().typ), @tagName(model.output.typ),
+            model.n_attn_layers,                                                                       model.n_conv_layers, @tagName(l0.ffnUp().typ), @tagName(l0.ffnDown().typ), @tagName(model.output.typ),
             if (l0.ffnUp().x8) (if (model.output_coarse != null) "x8 (pruned)" else "x8") else "rows",
         });
         if (c.n_experts > 0) {
@@ -457,32 +536,27 @@ pub fn main(init: std.process.Init) !void {
 
     if (args.bench) |b| return bench(gpa, io, &st, b[0], b[1]);
     if (args.server) {
-        const model_name = std.fs.path.stem(args.model.?);
+        const model_name = std.fs.path.basename(args.model.?);
         return server_mod.run(gpa, io, &gen, .{
             .host = args.host,
             .port = args.port,
             .model_id = model_name,
             .no_think = args.no_think,
+            .timeout_sec = args.timeout_sec,
         });
     }
+
+    installSignalHandler();
 
     var tokens: std.ArrayList(u32) = .empty;
     defer tokens.deinit(gpa);
 
     if (args.chat) {
         var cur_n_predict: usize = args.n_predict orelse 0;
-        if (builtin.os.tag == .windows) {
-            platform.setupCtrlHandler(winCtrlHandler);
-        } else if (@hasDecl(std.posix, "sigaction") and @hasDecl(std.posix, "SIG")) {
-            var act: std.posix.Sigaction = std.mem.zeroes(std.posix.Sigaction);
-            act.handler = .{ .handler = sigHandler };
-            if (@hasDecl(std.posix, "SA") and @hasDecl(std.posix.SA, "RESTART")) act.flags = std.posix.SA.RESTART;
-            std.posix.sigaction(std.posix.SIG.INT, &act, null);
-        }
         const tpl: chat_mod.Template = .detect(&tok);
         const has_think = chat_mod.hasThinkSwitch(&tok, model.file.getString("tokenizer.chat_template"));
         var in_buf: [64 * 1024]u8 = undefined;
-        var stdin = std.Io.File.stdin().reader(io, &in_buf);
+        var win_stdin = if (builtin.os.tag == .windows) std.Io.File.stdin().reader(io, &in_buf) else {};
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(gpa);
         var chat: chat_mod.Writer = .{ .gpa = gpa, .buf = &text, .tpl = tpl };
@@ -498,10 +572,13 @@ pub fn main(init: std.process.Init) !void {
             };
             if (exists) {
                 gen.loadCache(cp) catch |e| fail("failed to load prompt cache '{s}': {s}", .{ cp, @errorName(e) });
-                first = false;
+                first = gen.cached.items.len == 0;
+                pending = null;
                 if (args.verbose) {
                     std.debug.print("loaded chat cache '{s}' ({d} tokens, pos {d})\n", .{ cp, gen.cached.items.len, st.pos });
                 }
+            } else if (!args.prompt_cache_all) {
+                gen.prompt_cache_save = cp;
             }
         }
 
@@ -514,24 +591,52 @@ pub fn main(init: std.process.Init) !void {
         , .{ @tagName(tpl), @tagName(st.cache_type), pool.nth, if (cur_n_predict == 0) "unlimited" else "custom" });
         while (true) {
             std.debug.print("\n\x1b[1;32mUser>\x1b[0m ", .{});
-            const line = (stdin.interface.takeDelimiter('\n') catch |e| switch (e) {
-                error.StreamTooLong => {
-                    std.debug.print("input line too long (max {d} bytes)\n", .{in_buf.len});
-                    _ = stdin.interface.discardDelimiterInclusive('\n') catch break;
-                    continue;
-                },
-                error.ReadFailed => break,
-            }) orelse break;
+            const line = if (builtin.os.tag == .windows)
+                (win_stdin.interface.takeDelimiter('\n') catch |e| switch (e) {
+                    error.StreamTooLong => {
+                        std.debug.print("input line too long (max {d} bytes)\n", .{in_buf.len});
+                        _ = win_stdin.interface.discardDelimiterInclusive('\n') catch break;
+                        continue;
+                    },
+                    error.ReadFailed => {
+                        if (gen_mod.interrupted.swap(false, .monotonic)) {
+                            win_stdin = std.Io.File.stdin().reader(io, &in_buf);
+                            std.debug.print("\n(type /quit or press Ctrl-D to exit)\n", .{});
+                            continue;
+                        }
+                        break;
+                    },
+                }) orelse break
+            else
+                (readChatLinePosix(&in_buf) catch |e| switch (e) {
+                    error.StreamTooLong => {
+                        std.debug.print("input line too long (max {d} bytes)\n", .{in_buf.len});
+                        continue;
+                    },
+                    error.Interrupted => {
+                        gen_mod.interrupted.store(false, .monotonic);
+                        std.debug.print("\n(type /quit or press Ctrl-D to exit)\n", .{});
+                        continue;
+                    },
+                    error.ReadFailed => {
+                        if (gen_mod.interrupted.swap(false, .monotonic)) {
+                            std.debug.print("\n(type /quit or press Ctrl-D to exit)\n", .{});
+                            continue;
+                        }
+                        break;
+                    },
+                }) orelse break;
             const msg = std.mem.trim(u8, line, " \r\t");
             if (msg.len == 0) continue;
 
             if (std.mem.startsWith(u8, msg, "/")) {
-                var it = std.mem.tokenizeScalar(u8, msg, ' ');
+                var it = std.mem.tokenizeAny(u8, msg, " \t");
                 const cmd = it.next() orelse "";
                 if (std.mem.eql(u8, cmd, "/quit") or std.mem.eql(u8, cmd, "/exit")) {
                     break;
                 } else if (std.mem.eql(u8, cmd, "/save")) {
-                    const path = it.next() orelse args.prompt_cache orelse {
+                    const rest_path = std.mem.trim(u8, msg[cmd.len..], " \t");
+                    const path = if (rest_path.len > 0) rest_path else args.prompt_cache orelse {
                         std.debug.print("usage: /save <path>\n", .{});
                         continue;
                     };
@@ -542,15 +647,18 @@ pub fn main(init: std.process.Init) !void {
                     std.debug.print("saved cache to '{s}' ({d} tokens, pos {d})\n", .{ path, gen.cached.items.len, st.pos });
                     continue;
                 } else if (std.mem.eql(u8, cmd, "/load")) {
-                    const path = it.next() orelse args.prompt_cache orelse {
+                    const rest_path = std.mem.trim(u8, msg[cmd.len..], " \t");
+                    const path = if (rest_path.len > 0) rest_path else args.prompt_cache orelse {
                         std.debug.print("usage: /load <path>\n", .{});
                         continue;
                     };
                     gen.loadCache(path) catch |e| {
                         std.debug.print("error loading cache from '{s}': {s}\n", .{ path, @errorName(e) });
+                        first = gen.cached.items.len == 0;
+                        pending = null;
                         continue;
                     };
-                    first = false;
+                    first = gen.cached.items.len == 0;
                     pending = null;
                     std.debug.print("loaded cache from '{s}' ({d} tokens, pos {d})\n", .{ path, gen.cached.items.len, st.pos });
                     continue;
@@ -560,8 +668,8 @@ pub fn main(init: std.process.Init) !void {
                     pending = null;
                     std.debug.print("context cleared.\n", .{});
                     continue;
-                } else if (std.mem.startsWith(u8, cmd, "/predict") or std.mem.startsWith(u8, cmd, "/tokens")) {
-                    var pit = std.mem.tokenizeScalar(u8, msg, ' ');
+                } else if (std.mem.eql(u8, cmd, "/predict") or std.mem.eql(u8, cmd, "/tokens")) {
+                    var pit = std.mem.tokenizeAny(u8, msg, " \t");
                     _ = pit.next();
                     if (pit.next()) |val| {
                         if (std.mem.eql(u8, val, "-1") or std.mem.eql(u8, val, "0") or std.mem.eql(u8, val, "inf")) {
@@ -604,18 +712,29 @@ pub fn main(init: std.process.Init) !void {
                 }
             }
 
-            text.clearRetainingCapacity();
+            chat.reset();
             tokens.clearRetainingCapacity();
             if (pending) |p| {
                 try tokens.append(gpa, p);
-                try text.appendSlice(gpa, tpl.turnSeparator());
-            } else if (!first) {
-                if (tok.eog.len > 0) {
-                    try tokens.append(gpa, tok.eog[0]);
-                } else if (tok.eos) |eos| {
-                    try tokens.append(gpa, eos);
+                if (tpl.turnSeparator().len > 0) {
+                    try tok.encode(gpa, tpl.turnSeparator(), false, false, &tokens);
                 }
-                try text.appendSlice(gpa, tpl.turnSeparator());
+            } else if (!first) {
+                const close_tok = tpl.turnCloseToken();
+                const before_close = tokens.items.len;
+                if (close_tok.len > 0) {
+                    try tok.encode(gpa, close_tok, false, true, &tokens);
+                }
+                if (tokens.items.len == before_close) {
+                    if (tok.eog.len > 0) {
+                        try tokens.append(gpa, tok.eog[0]);
+                    } else if (tok.eos) |eos| {
+                        try tokens.append(gpa, eos);
+                    }
+                }
+                if (tpl.turnSeparator().len > 0) {
+                    try tok.encode(gpa, tpl.turnSeparator(), false, false, &tokens);
+                }
             }
             if (first) {
                 try chat.begin();
@@ -623,11 +742,16 @@ pub fn main(init: std.process.Init) !void {
             }
             try chat.turn("user", msg);
             try chat.assistantHeader(has_think, args.no_think);
-            try tok.encode(gpa, text.items, first, true, &tokens);
-            first = false;
+            try chat.encodeTokens(&tok, gpa, first, &tokens);
             std.debug.print("\x1b[1;35mAssistant>\x1b[0m ", .{});
             gen_mod.interrupted.store(false, .monotonic);
             pending = gen.run(tokens.items, cur_n_predict, &out) catch |e| blk: {
+                if (e == error.Interrupted) {
+                    std.debug.print("\n[interrupted]\n", .{});
+                    pending = null;
+                    first = gen.cached.items.len == 0;
+                    continue;
+                }
                 if (e != error.ContextFull) return e;
                 std.debug.print("\n[context full: pos {d}/{d}. Attempting context shift...]\n", .{ st.pos, st.ctx });
                 if (gen.cached.items.len > 64) {
@@ -657,6 +781,12 @@ pub fn main(init: std.process.Init) !void {
                     try shifted.appendSlice(gpa, tokens.items);
                     gen.reset();
                     break :blk gen.run(shifted.items, cur_n_predict, &out) catch |e2| {
+                        if (e2 == error.Interrupted) {
+                            std.debug.print("\n[interrupted]\n", .{});
+                            pending = null;
+                            first = gen.cached.items.len == 0;
+                            continue;
+                        }
                         std.debug.print("\n[StreamingLLM context shift failed: {s}. Use /reset or /clear to restart]\n", .{@errorName(e2)});
                         first = true;
                         pending = null;
@@ -669,6 +799,11 @@ pub fn main(init: std.process.Init) !void {
             };
             try out.flush();
             try out.emit("\n");
+            if (gen.was_interrupted) {
+                std.debug.print("[interrupted]\n", .{});
+                pending = null;
+            }
+            first = gen.cached.items.len == 0;
             std.debug.print("\x1b[2;37m[{d} tokens in cache, pos {d}/{d}]\x1b[0m\n", .{ gen.cached.items.len, st.pos, st.ctx });
         }
 
@@ -715,8 +850,18 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.emit(prompt);
-    _ = try gen.runPrompt(tokens.items, args.n_predict orelse 256, &out);
+    var prompt_interrupted = false;
+    _ = gen.runPrompt(tokens.items, args.n_predict orelse 256, &out) catch |e| switch (e) {
+        error.ContextFull => fail("prompt ({d} tokens) exceeds context length ({d})", .{ tokens.items.len, st.ctx }),
+        error.Interrupted => blk: {
+            prompt_interrupted = true;
+            break :blk null;
+        },
+        else => return e,
+    };
+    if (gen.was_interrupted) prompt_interrupted = true;
     try out.flush();
+    if (prompt_interrupted) std.debug.print("\n[interrupted]\n", .{});
 
     if (args.prompt_cache) |cp| {
         if (args.prompt_cache_all) {
@@ -744,7 +889,8 @@ fn bench(gpa: std.mem.Allocator, io: std.Io, st: *model_mod.State, pp: usize, tg
     if (pp > 0) {
         _ = try st.forward(toks[0..pp]);
         const ns = timer.lap();
-        std.debug.print("pp{d}: {d:.2} tok/s ({d:.1} ms)\n", .{ pp, @as(f64, @floatFromInt(pp)) * 1e9 / @as(f64, @floatFromInt(ns)), @as(f64, @floatFromInt(ns)) / 1e6 });
+        const tps = if (ns == 0) 0.0 else @as(f64, @floatFromInt(pp)) * 1e9 / @as(f64, @floatFromInt(ns));
+        std.debug.print("pp{d}: {d:.2} tok/s ({d:.1} ms)\n", .{ pp, tps, @as(f64, @floatFromInt(ns)) / 1e6 });
     }
     if (tg > 0) {
         const depth = st.pos;
@@ -755,10 +901,11 @@ fn bench(gpa: std.mem.Allocator, io: std.Io, st: *model_mod.State, pp: usize, tg
             t = sampler_mod.argmax(l);
         }
         const ns = timer.lap();
+        const tps = if (ns == 0) 0.0 else @as(f64, @floatFromInt(tg)) * 1e9 / @as(f64, @floatFromInt(ns));
         const depth_msg = if (depth > 0) std.fmt.allocPrint(gpa, " @ ctx {d}", .{depth}) catch "" else "";
         defer if (depth > 0 and depth_msg.len > 0) gpa.free(depth_msg);
         std.debug.print("tg{d}{s}: {d:.2} tok/s ({d:.2} ms/tok)\n", .{
-            tg, depth_msg, @as(f64, @floatFromInt(tg)) * 1e9 / @as(f64, @floatFromInt(ns)), @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(tg)),
+            tg, depth_msg, tps, @as(f64, @floatFromInt(ns)) / 1e6 / @as(f64, @floatFromInt(tg)),
         });
     }
 }

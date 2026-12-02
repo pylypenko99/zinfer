@@ -155,7 +155,7 @@ pub const File = struct {
         return self;
     }
 
-    fn deinitTables(self: *File, gpa: std.mem.Allocator) void {
+    pub fn deinitTables(self: *File, gpa: std.mem.Allocator) void {
         self.kv.deinit(gpa);
         self.tensors.deinit(gpa);
     }
@@ -209,6 +209,7 @@ pub const File = struct {
                     if (et.fixedSize()) |sz| {
                         _ = try c.bytes(std.math.mul(usize, n, sz) catch return error.InvalidGguf);
                     } else if (et == .string) {
+                        if (n > (c.buf.len - c.pos) / 8) return error.InvalidGguf;
                         for (0..n) |_| _ = try c.string();
                     } else return error.UnsupportedGgufArray;
                     break :blk .{ .array = .{ .elem = et, .len = n, .data = c.buf[start..c.pos] } };
@@ -218,7 +219,7 @@ pub const File = struct {
         }
     };
 
-    fn parse(self: *File, gpa: std.mem.Allocator) !void {
+    pub fn parse(self: *File, gpa: std.mem.Allocator) !void {
         var c: Cursor = .{ .buf = self.map };
         if (!std.mem.eql(u8, try c.bytes(4), "GGUF")) return error.NotGguf;
         self.version = try c.int(u32);
@@ -258,6 +259,7 @@ pub const File = struct {
         while (it.next()) |ti| {
             const l = ti.typ.layout() orelse continue; // reported at use site
             const elems = ti.nelems() orelse return error.InvalidGguf;
+            if (elems == 0) return error.InvalidGguf;
             const n: usize = std.math.cast(usize, elems) orelse return error.InvalidGguf;
             if (ti.dims[0] % l.block != 0 or n % l.block != 0) return error.InvalidGguf;
             const nbytes = std.math.mul(usize, n / l.block, l.bytes) catch return error.InvalidGguf;
@@ -329,7 +331,7 @@ test "tensor dims overflowing u64 are rejected" {
     try w.writeInt(u32, 2, .little); // n_dims
     try w.writeInt(u64, 1 << 33, .little);
     try w.writeInt(u64, 1 << 33, .little);
-    try w.writeInt(u32, @intFromEnum(GgmlType.f32), .little);
+    try w.writeInt(u32, @backingInt(GgmlType.f32), .little);
     try w.writeInt(u64, 0, .little); // offset
     const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
 
@@ -348,8 +350,8 @@ test "truncated and oversized GGUF inputs fail cleanly" {
     try w.writeInt(u64, 1, .little); // n_kv
     try w.writeInt(u64, 3, .little); // key length
     try w.writeAll("key");
-    try w.writeInt(u32, @intFromEnum(ValueType.array), .little);
-    try w.writeInt(u32, @intFromEnum(ValueType.string), .little); // element type
+    try w.writeInt(u32, @backingInt(ValueType.array), .little);
+    try w.writeInt(u32, @backingInt(ValueType.string), .little); // element type
     try w.writeInt(u64, 2, .little); // element count
     try w.writeInt(u64, 1 << 40, .little); // first string claims 2^40 bytes
     try w.writeAll("ab");
@@ -394,7 +396,7 @@ test "malformed GGUF counts, alignment, data_offset, and non-block tensors fail 
         const k = "general.alignment";
         try w.writeInt(u64, k.len, .little);
         try w.writeAll(k);
-        try w.writeInt(u32, @intFromEnum(ValueType.u64), .little);
+        try w.writeInt(u32, @backingInt(ValueType.u64), .little);
         try w.writeInt(u64, bad_align, .little);
         const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
         var f: File = .{ .map = bytes };
@@ -412,7 +414,7 @@ test "malformed GGUF counts, alignment, data_offset, and non-block tensors fail 
         const k = "general.alignment";
         try w.writeInt(u64, k.len, .little);
         try w.writeAll(k);
-        try w.writeInt(u32, @intFromEnum(ValueType.u64), .little);
+        try w.writeInt(u32, @backingInt(ValueType.u64), .little);
         try w.writeInt(u64, 4096, .little);
         const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
         var f: File = .{ .map = bytes };
@@ -431,8 +433,46 @@ test "malformed GGUF counts, alignment, data_offset, and non-block tensors fail 
         try w.writeAll("t");
         try w.writeInt(u32, 1, .little);
         try w.writeInt(u64, 16, .little);
-        try w.writeInt(u32, @intFromEnum(GgmlType.q4_0), .little);
+        try w.writeInt(u32, @backingInt(GgmlType.q4_0), .little);
         try w.writeInt(u64, 0, .little);
+        const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+        var f: File = .{ .map = bytes };
+        defer f.deinitTables(gpa);
+        try std.testing.expectError(error.InvalidGguf, f.parse(gpa));
+    }
+
+    // 5. zero-element tensor dims = [128, 0] rejected cleanly
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 1, .little);
+        try w.writeInt(u64, 0, .little);
+        try w.writeInt(u64, 1, .little);
+        try w.writeAll("z");
+        try w.writeInt(u32, 2, .little);
+        try w.writeInt(u64, 128, .little);
+        try w.writeInt(u64, 0, .little);
+        try w.writeInt(u32, @backingInt(GgmlType.f32), .little);
+        try w.writeInt(u64, 0, .little);
+        const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+        var f: File = .{ .map = bytes };
+        defer f.deinitTables(gpa);
+        try std.testing.expectError(error.InvalidGguf, f.parse(gpa));
+    }
+
+    // 6. oversized string array count fails immediately in O(1)
+    {
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 0, .little);
+        try w.writeInt(u64, 1, .little);
+        try w.writeInt(u64, 1, .little);
+        try w.writeAll("a");
+        try w.writeInt(u32, @backingInt(ValueType.array), .little);
+        try w.writeInt(u32, @backingInt(ValueType.string), .little);
+        try w.writeInt(u64, 1000, .little);
         const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
         var f: File = .{ .map = bytes };
         defer f.deinitTables(gpa);

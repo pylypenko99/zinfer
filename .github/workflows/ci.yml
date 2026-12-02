@@ -26,19 +26,25 @@ jobs:
       - name: Verify Zig version
         run: zig version
 
+      - name: Check formatting
+        run: zig fmt --check src build.zig
+
       - name: Build zinfer (fast, native)
-        run: zig build -Doptimize=fast
+        run: zig build -Doptimize=fast -Dstrip=true
 
       - name: Build zinfer (fast, baseline)
-        run: zig build -Doptimize=fast -Dcpu=baseline
+        run: zig build -Doptimize=fast -Dcpu=baseline -Dstrip=true
 
       - name: Build zinfer (fast, AVX-512)
-        run: zig build -Doptimize=fast -Dcpu=x86_64_v4
+        run: zig build -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
 
-      - name: Cross-compile for Windows (x86_64-windows AVX2)
-        run: zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
+      - name: Cross-compile for Windows (x86_64-windows AVX2 & AVX-512)
+        run: |
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
 
       - name: Run Test Suite
         run: |
           zig build test
-          zig test -Osafe -mcpu=native src/tests.zig
+          zig build test -Dcpu=baseline
+          zig build test -Dtest-optimize=debug

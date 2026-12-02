@@ -18,9 +18,10 @@ pub const Pre = enum {
     gpt2,
 };
 
-const TokType = enum(u8) { undefined = 0, normal = 1, unknown = 2, control = 3, user_defined = 4, unused = 5, byte = 6, _ };
+pub const TokType = enum(u8) { undefined = 0, normal = 1, unknown = 2, control = 3, user_defined = 4, unused = 5, byte = 6, _ };
 
 const Merge = struct { rank: u32, id: u32 };
+const SpecialBucket = struct { start: u32 = 0, len: u32 = 0 };
 
 pub const Tokenizer = struct {
     kind: Kind,
@@ -35,15 +36,17 @@ pub const Tokenizer = struct {
     /// Decoded bytes of every token.
     piece_off: []u32,
     piece_buf: []u8,
-    /// Special tokens sorted by descending length.
+    /// Special tokens sorted by starting byte, then descending length.
     specials: []u32,
     special_first: std.StaticBitSet(256) = .empty,
+    special_buckets: [256]SpecialBucket = @splat(.{}),
     /// Token for each raw byte (gpt2 mapped char, or spm <0xXX>).
     byte_tok: [256]?u32 = @splat(null),
     bos: ?u32 = null,
     eos: ?u32 = null,
     add_bos: bool = false,
     add_space_prefix: bool = false,
+    max_nl_len: usize = 1,
     eog: []u32,
 
     pub fn init(gpa: Allocator, f: *const gguf.File) !Tokenizer {
@@ -93,11 +96,24 @@ pub const Tokenizer = struct {
 
         try self.map.ensureTotalCapacity(gpa, @intCast(n));
         // Iterate backwards so the lowest id wins on duplicate strings.
+        var max_nl_len: usize = 1;
         var i = n;
         while (i > 0) {
             i -= 1;
-            self.map.putAssumeCapacity(vocab[i], @intCast(i));
+            const s = vocab[i];
+            self.map.putAssumeCapacity(s, @intCast(i));
+            if (types[i] == .normal and s.len > max_nl_len) {
+                var all_nl = true;
+                for (s) |ch| {
+                    if (ch != '\n') {
+                        all_nl = false;
+                        break;
+                    }
+                }
+                if (all_nl) max_nl_len = s.len;
+            }
         }
+        self.max_nl_len = max_nl_len;
 
         if (kind == .spm) {
             const sa = f.getArray("tokenizer.ggml.scores") orelse return error.MissingTokenizer;
@@ -214,7 +230,7 @@ pub const Tokenizer = struct {
         const off = try gpa.alloc(u32, self.vocab.len + 1);
         errdefer gpa.free(off);
         for (self.vocab, 0..) |s, id| {
-            off[id] = @intCast(buf.items.len);
+            off[id] = std.math.cast(u32, buf.items.len) orelse return error.VocabTooLarge;
             switch (self.types[id]) {
                 .control, .unused, .unknown => {},
                 .user_defined => try buf.appendSlice(gpa, s),
@@ -250,7 +266,7 @@ pub const Tokenizer = struct {
                 },
             }
         }
-        off[self.vocab.len] = @intCast(buf.items.len);
+        off[self.vocab.len] = std.math.cast(u32, buf.items.len) orelse return error.VocabTooLarge;
         self.piece_off = off;
         self.piece_buf = try buf.toOwnedSlice(gpa);
     }
@@ -266,10 +282,21 @@ pub const Tokenizer = struct {
         }
         std.mem.sort(u32, list.items, self, struct {
             fn lt(s: *Tokenizer, a: u32, b: u32) bool {
-                return s.vocab[a].len > s.vocab[b].len;
+                const sa = s.vocab[a];
+                const sb = s.vocab[b];
+                if (sa[0] != sb[0]) return sa[0] < sb[0];
+                return sa.len > sb.len;
             }
         }.lt);
         self.specials = try list.toOwnedSlice(gpa);
+        self.special_buckets = @splat(.{});
+        for (self.specials, 0..) |id, idx| {
+            const b = self.vocab[id][0];
+            if (self.special_buckets[b].len == 0) {
+                self.special_buckets[b].start = @intCast(idx);
+            }
+            self.special_buckets[b].len += 1;
+        }
     }
 
     fn buildEog(self: *Tokenizer, gpa: Allocator, f: *const gguf.File) !void {
@@ -283,7 +310,7 @@ pub const Tokenizer = struct {
                 if (std.mem.indexOfScalar(u32, list.items, id) == null) try list.append(gpa, id);
             }
         }
-        for ([_][]const u8{ "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>", "<end_of_turn>", "<turn|>", "<|tool_response>" }) |s| {
+        for ([_][]const u8{ "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>", "</s>", "<end_of_turn>", "<turn|>", "<|tool_response>", "<|end|>", "<｜end▁of▁sentence｜>" }) |s| {
             if (self.map.get(s)) |id| if (isSpecial(self.types[id]) and std.mem.indexOfScalar(u32, list.items, id) == null)
                 try list.append(gpa, id);
         }
@@ -295,6 +322,7 @@ pub const Tokenizer = struct {
     }
 
     pub fn piece(self: *const Tokenizer, id: u32) []const u8 {
+        if (id >= self.vocab.len or id + 1 >= self.piece_off.len) return "";
         return self.piece_buf[self.piece_off[id]..self.piece_off[id + 1]];
     }
 
@@ -302,22 +330,35 @@ pub const Tokenizer = struct {
         return self.map.get(s);
     }
 
-    /// Encode text. Special-token strings are matched when `parse_special`;
-    /// then a text that already starts with the BOS string (chat templates)
-    /// gets no second BOS from `add_bos`.
-    pub fn encode(self: *const Tokenizer, gpa: Allocator, text: []const u8, add_bos: bool, parse_special: bool, out: *std.ArrayList(u32)) !void {
-        if (add_bos and self.add_bos) if (self.bos) |b| {
-            if (!(parse_special and std.mem.startsWith(u8, text, self.vocab[b]))) try out.append(gpa, b);
+    fn normalTokenId(self: *const Tokenizer, s: []const u8) ?u32 {
+        const id = self.map.get(s) orelse return null;
+        if (self.types.len > 0 and self.types[id] != .normal) return null;
+        return id;
+    }
+
+    /// Append BOS when `self.add_bos` is set and the first segment doesn't already
+    /// begin with the BOS string under special-token parsing.
+    pub fn appendBosIfNeeded(self: *const Tokenizer, gpa: Allocator, first_text: []const u8, parse_special: bool, out: *std.ArrayList(u32)) !void {
+        if (self.add_bos) if (self.bos) |b| {
+            const matched = parse_special and first_text.len > 0 and self.special_first.isSet(first_text[0]) and self.matchSpecial(first_text) == b;
+            if (!matched) try out.append(gpa, b);
         };
+    }
+
+    /// Encode a text span without emitting BOS, preserving `first_fragment` state
+    /// across adjacent template/text segments.
+    pub fn encodeSpan(self: *const Tokenizer, gpa: Allocator, text: []const u8, parse_special: bool, first_fragment: *bool, out: *std.ArrayList(u32)) !void {
         var start: usize = 0;
         var i: usize = 0;
-        var first_fragment = true;
         while (i < text.len) {
             if (parse_special and self.special_first.isSet(text[i])) {
                 if (self.matchSpecial(text[i..])) |id| {
-                    if (i > start) try self.encodeText(gpa, text[start..i], first_fragment, out);
-                    first_fragment = false;
+                    if (i > start) {
+                        try self.encodeText(gpa, text[start..i], first_fragment.*, out);
+                        first_fragment.* = false;
+                    }
                     try out.append(gpa, id);
+                    first_fragment.* = false;
                     i += self.vocab[id].len;
                     start = i;
                     continue;
@@ -325,11 +366,24 @@ pub const Tokenizer = struct {
             }
             i += 1;
         }
-        if (text.len > start) try self.encodeText(gpa, text[start..], first_fragment, out);
+        if (text.len > start) {
+            try self.encodeText(gpa, text[start..], first_fragment.*, out);
+            first_fragment.* = false;
+        }
+    }
+
+    /// Encode text. Special-token strings are matched when `parse_special`;
+    /// then a text that already starts with the BOS string (chat templates)
+    /// gets no second BOS from `add_bos`.
+    pub fn encode(self: *const Tokenizer, gpa: Allocator, text: []const u8, add_bos: bool, parse_special: bool, out: *std.ArrayList(u32)) !void {
+        if (add_bos) try self.appendBosIfNeeded(gpa, text, parse_special, out);
+        var first_fragment = true;
+        try self.encodeSpan(gpa, text, parse_special, &first_fragment, out);
     }
 
     fn matchSpecial(self: *const Tokenizer, s: []const u8) ?u32 {
-        for (self.specials) |id| if (std.mem.startsWith(u8, s, self.vocab[id])) return id;
+        const b = self.special_buckets[s[0]];
+        for (self.specials[b.start .. b.start + b.len]) |id| if (std.mem.startsWith(u8, s, self.vocab[id])) return id;
         return null;
     }
 
@@ -353,14 +407,31 @@ pub const Tokenizer = struct {
             if (text[i] == '\n') {
                 var j = i + 1;
                 while (j < text.len and text[j] == '\n') : (j += 1) {}
-                const nl = text[i..j];
+                var rem = text[i..j];
                 i = j;
-                if (self.map.get(nl)) |id| {
-                    try out.append(gpa, id);
-                    continue;
-                }
-                if (self.map.get("\n")) |id| {
-                    for (0..nl.len) |_| try out.append(gpa, id);
+                while (rem.len > 0) {
+                    if (rem.len <= self.max_nl_len) {
+                        if (self.normalTokenId(rem)) |id| {
+                            try out.append(gpa, id);
+                            break;
+                        }
+                    }
+                    var matched = false;
+                    var prefix_len = @min(rem.len - 1, self.max_nl_len);
+                    while (prefix_len > 0) : (prefix_len -= 1) {
+                        if (self.normalTokenId(rem[0..prefix_len])) |id| {
+                            try out.append(gpa, id);
+                            rem = rem[prefix_len..];
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched) {
+                        if (self.byte_tok['\n']) |id| {
+                            try out.append(gpa, id);
+                        }
+                        rem = rem[1..];
+                    }
                 }
                 continue;
             }
@@ -378,15 +449,19 @@ pub const Tokenizer = struct {
             var k: usize = 0;
             const s = norm.items;
             while (k < s.len) {
-                const l = @min(std.unicode.utf8ByteSequenceLength(s[k]) catch 1, s.len - k);
-                const cp_bytes = s[k .. k + l];
-                k += l;
-                if (self.map.get(cp_bytes)) |id| {
-                    try syms.append(gpa, id);
-                } else {
-                    for (cp_bytes) |b| {
-                        if (self.byte_tok[b]) |t| try syms.append(gpa, t);
+                if (utf8StepLen(s[k..])) |l| {
+                    const cp_bytes = s[k .. k + l];
+                    k += l;
+                    if (self.normalTokenId(cp_bytes)) |id| {
+                        try syms.append(gpa, id);
+                    } else {
+                        for (cp_bytes) |b| {
+                            if (self.byte_tok[b]) |t| try syms.append(gpa, t);
+                        }
                     }
+                } else {
+                    if (self.byte_tok[s[k]]) |t| try syms.append(gpa, t);
+                    k += 1;
                 }
             }
 
@@ -578,7 +653,7 @@ pub const Tokenizer = struct {
                 const l = std.unicode.utf8Encode(byte_to_cp[c], &tmp) catch unreachable;
                 try mapped.appendSlice(gpa, tmp[0..l]);
             }
-            if (self.map.get(mapped.items)) |id| return out.append(gpa, id);
+            if (self.normalTokenId(mapped.items)) |id| return out.append(gpa, id);
         }
         syms.clearRetainingCapacity();
         for (word) |c| if (self.byte_tok[c]) |t| try syms.append(gpa, t);
@@ -601,7 +676,7 @@ pub const Tokenizer = struct {
         defer syms.deinit(gpa);
         var k: usize = 0;
         while (k < s.len) {
-            const l = @min(std.unicode.utf8ByteSequenceLength(s[k]) catch 1, s.len - k);
+            const l = utf8StepLen(s[k..]) orelse 1;
             try syms.append(gpa, .{ .a = k, .b = k + l });
             k += l;
         }
@@ -610,7 +685,7 @@ pub const Tokenizer = struct {
                 var best_score: f32 = -std.math.inf(f32);
                 var best_at: ?usize = null;
                 for (0..syms.items.len - 1) |q| {
-                    if (self.map.get(s[syms.items[q].a..syms.items[q + 1].b])) |id| {
+                    if (self.normalTokenId(s[syms.items[q].a..syms.items[q + 1].b])) |id| {
                         if (self.scores[id] > best_score) {
                             best_score = self.scores[id];
                             best_at = q;
@@ -649,7 +724,7 @@ pub const Tokenizer = struct {
                     right: u32,
                     alloc: Allocator,
                 ) !void {
-                    if (tok.map.get(str[nodes_arr[left].a..nodes_arr[right].b])) |id| {
+                    if (tok.normalTokenId(str[nodes_arr[left].a..nodes_arr[right].b])) |id| {
                         const sc = tok.scores[id];
                         if (sc > -std.math.inf(f32)) {
                             try heapPush(SpmHeapItem, less, h, .{
@@ -712,7 +787,7 @@ pub const Tokenizer = struct {
             }
         }
         for (syms.items) |sym| {
-            if (self.map.get(s[sym.a..sym.b])) |id| {
+            if (self.normalTokenId(s[sym.a..sym.b])) |id| {
                 try out.append(gpa, id);
             } else for (s[sym.a..sym.b]) |c| {
                 if (self.byte_tok[c]) |t| try out.append(gpa, t);
@@ -749,16 +824,24 @@ const cp_to_byte: [324]i16 = blk: {
 
 const Cp = struct { cp: u21, off: usize };
 
+fn utf8StepLen(s: []const u8) ?usize {
+    const l = std.unicode.utf8ByteSequenceLength(s[0]) catch return null;
+    if (l > s.len) return null;
+    _ = std.unicode.utf8Decode(s[0..l]) catch return null;
+    return l;
+}
+
 fn decodeCps(gpa: Allocator, text: []const u8, out: *std.ArrayList(Cp)) !void {
     var i: usize = 0;
     while (i < text.len) {
-        const l = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        const cp: u21 = if (i + l <= text.len)
-            std.unicode.utf8Decode(text[i..][0..l]) catch 0xFFFD
-        else
-            0xFFFD;
-        try out.append(gpa, .{ .cp = cp, .off = i });
-        i += if (i + l <= text.len) l else 1;
+        if (utf8StepLen(text[i..])) |l| {
+            const cp = std.unicode.utf8Decode(text[i..][0..l]) catch unreachable;
+            try out.append(gpa, .{ .cp = cp, .off = i });
+            i += l;
+        } else {
+            try out.append(gpa, .{ .cp = 0xFFFD, .off = i });
+            i += 1;
+        }
     }
 }
 
@@ -808,69 +891,69 @@ pub fn classify(cp: u21) Class {
         .{ 0x3000, 0x3000 },
     })) return .space;
     if (inRanges(cp, &.{
-        .{ 0xB2, 0xB3 },         .{ 0xB9, 0xB9 },         .{ 0xBC, 0xBE },         .{ 0x660, 0x669 },
-        .{ 0x6F0, 0x6F9 },       .{ 0x7C0, 0x7C9 },       .{ 0x966, 0x96F },       .{ 0x9E6, 0x9EF },
-        .{ 0xA66, 0xA6F },       .{ 0xAE6, 0xAEF },       .{ 0xB66, 0xB6F },       .{ 0xBE6, 0xBF2 },
-        .{ 0xC66, 0xC6F },       .{ 0xCE6, 0xCEF },       .{ 0xD66, 0xD78 },       .{ 0xE50, 0xE59 },
-        .{ 0xED0, 0xED9 },       .{ 0xF20, 0xF33 },       .{ 0x1040, 0x1049 },     .{ 0x17E0, 0x17E9 },
-        .{ 0x1810, 0x1819 },     .{ 0x2070, 0x2070 },     .{ 0x2074, 0x2079 },     .{ 0x2080, 0x2089 },
-        .{ 0x2150, 0x2189 },     .{ 0x2460, 0x249B },     .{ 0x24EA, 0x24FF },     .{ 0x2776, 0x2793 },
-        .{ 0x3007, 0x3007 },     .{ 0x3021, 0x3029 },     .{ 0x3038, 0x303A },     .{ 0x3192, 0x3195 },
-        .{ 0x3220, 0x3229 },     .{ 0x3248, 0x324F },     .{ 0x3251, 0x325F },     .{ 0x3280, 0x3289 },
-        .{ 0x32B1, 0x32BF },     .{ 0xFF10, 0xFF19 },     .{ 0x10107, 0x10133 },   .{ 0x102E0, 0x102FB },
-        .{ 0x104A0, 0x104A9 },   .{ 0x11066, 0x1106F },   .{ 0x16B5B, 0x16B61 },   .{ 0x1D2E0, 0x1D2F3 },
-        .{ 0x1D7CE, 0x1D7FF },   .{ 0x1E950, 0x1E959 },   .{ 0x1F100, 0x1F10C },
+        .{ 0xB2, 0xB3 },       .{ 0xB9, 0xB9 },       .{ 0xBC, 0xBE },       .{ 0x660, 0x669 },
+        .{ 0x6F0, 0x6F9 },     .{ 0x7C0, 0x7C9 },     .{ 0x966, 0x96F },     .{ 0x9E6, 0x9EF },
+        .{ 0xA66, 0xA6F },     .{ 0xAE6, 0xAEF },     .{ 0xB66, 0xB6F },     .{ 0xBE6, 0xBF2 },
+        .{ 0xC66, 0xC6F },     .{ 0xCE6, 0xCEF },     .{ 0xD66, 0xD78 },     .{ 0xE50, 0xE59 },
+        .{ 0xED0, 0xED9 },     .{ 0xF20, 0xF33 },     .{ 0x1040, 0x1049 },   .{ 0x17E0, 0x17E9 },
+        .{ 0x1810, 0x1819 },   .{ 0x2070, 0x2070 },   .{ 0x2074, 0x2079 },   .{ 0x2080, 0x2089 },
+        .{ 0x2150, 0x2189 },   .{ 0x2460, 0x249B },   .{ 0x24EA, 0x24FF },   .{ 0x2776, 0x2793 },
+        .{ 0x3007, 0x3007 },   .{ 0x3021, 0x3029 },   .{ 0x3038, 0x303A },   .{ 0x3192, 0x3195 },
+        .{ 0x3220, 0x3229 },   .{ 0x3248, 0x324F },   .{ 0x3251, 0x325F },   .{ 0x3280, 0x3289 },
+        .{ 0x32B1, 0x32BF },   .{ 0xFF10, 0xFF19 },   .{ 0x10107, 0x10133 }, .{ 0x102E0, 0x102FB },
+        .{ 0x104A0, 0x104A9 }, .{ 0x11066, 0x1106F }, .{ 0x16B5B, 0x16B61 }, .{ 0x1D2E0, 0x1D2F3 },
+        .{ 0x1D7CE, 0x1D7FF }, .{ 0x1E950, 0x1E959 }, .{ 0x1F100, 0x1F10C },
     })) return .number;
     if (inRanges(cp, &.{
         // Latin-1 punctuation & symbols (letters ª µ º excluded)
-        .{ 0xA1, 0xA9 },         .{ 0xAB, 0xB1 },         .{ 0xB4, 0xB4 },         .{ 0xB6, 0xB8 },
-        .{ 0xBB, 0xBB },         .{ 0xBF, 0xBF },         .{ 0xD7, 0xD7 },         .{ 0xF7, 0xF7 },
+        .{ 0xA1, 0xA9 },       .{ 0xAB, 0xB1 },       .{ 0xB4, 0xB4 },        .{ 0xB6, 0xB8 },
+        .{ 0xBB, 0xBB },       .{ 0xBF, 0xBF },       .{ 0xD7, 0xD7 },        .{ 0xF7, 0xF7 },
         // Modifier symbols, combining marks
-        .{ 0x2C2, 0x2C5 },       .{ 0x2D2, 0x2DF },       .{ 0x2E5, 0x2EB },       .{ 0x2ED, 0x2ED },
-        .{ 0x2EF, 0x36F },       .{ 0x375, 0x375 },       .{ 0x37E, 0x37E },       .{ 0x384, 0x385 },
-        .{ 0x387, 0x387 },       .{ 0x3F6, 0x3F6 },       .{ 0x482, 0x489 },       .{ 0x55A, 0x55F },
-        .{ 0x589, 0x58A },       .{ 0x58D, 0x58F },       .{ 0x591, 0x5C7 },       .{ 0x5F3, 0x5F4 },
-        .{ 0x600, 0x61F },       .{ 0x64B, 0x65F },       .{ 0x66A, 0x66D },       .{ 0x670, 0x670 },
-        .{ 0x6D4, 0x6D4 },       .{ 0x6D6, 0x6ED },       .{ 0x6FD, 0x6FE },       .{ 0x700, 0x70F },
-        .{ 0x711, 0x711 },       .{ 0x730, 0x74A },       .{ 0x7A6, 0x7B0 },       .{ 0x900, 0x903 },
-        .{ 0x93A, 0x93C },       .{ 0x93E, 0x94F },       .{ 0x951, 0x957 },       .{ 0x962, 0x965 },
-        .{ 0x970, 0x970 },       .{ 0x981, 0x983 },       .{ 0x9BC, 0x9BC },       .{ 0x9BE, 0x9CD },
-        .{ 0x9D7, 0x9D7 },       .{ 0x9E2, 0x9E3 },       .{ 0xA01, 0xA03 },       .{ 0xA3C, 0xA51 },
-        .{ 0xA70, 0xA71 },       .{ 0xA81, 0xA83 },       .{ 0xABC, 0xABC },       .{ 0xABE, 0xACD },
-        .{ 0xB01, 0xB03 },       .{ 0xB3C, 0xB3C },       .{ 0xB3E, 0xB57 },       .{ 0xBBE, 0xBCD },
-        .{ 0xC00, 0xC04 },       .{ 0xC3E, 0xC56 },       .{ 0xC81, 0xC83 },       .{ 0xCBC, 0xCBC },
-        .{ 0xCBE, 0xCD6 },       .{ 0xD00, 0xD03 },       .{ 0xD3E, 0xD57 },       .{ 0xE31, 0xE31 },
-        .{ 0xE34, 0xE3A },       .{ 0xE3F, 0xE3F },       .{ 0xE47, 0xE4F },       .{ 0xEB1, 0xEB1 },
-        .{ 0xEB4, 0xEBC },       .{ 0xEC8, 0xECE },       .{ 0xF01, 0xF17 },       .{ 0xF3A, 0xF3F },
-        .{ 0xF71, 0xF87 },       .{ 0x102B, 0x103E },     .{ 0x104A, 0x104F },     .{ 0x10FB, 0x10FB },
-        .{ 0x1360, 0x1368 },     .{ 0x16EB, 0x16ED },     .{ 0x17B4, 0x17D6 },     .{ 0x1800, 0x180F },
-        .{ 0x1AB0, 0x1AFF },     .{ 0x1DC0, 0x1DFF },     .{ 0x1FBD, 0x1FBD },     .{ 0x1FBF, 0x1FC1 },
-        .{ 0x1FCD, 0x1FCF },     .{ 0x1FDD, 0x1FDF },     .{ 0x1FED, 0x1FEF },     .{ 0x1FFD, 0x1FFE },
+        .{ 0x2C2, 0x2C5 },     .{ 0x2D2, 0x2DF },     .{ 0x2E5, 0x2EB },      .{ 0x2ED, 0x2ED },
+        .{ 0x2EF, 0x36F },     .{ 0x375, 0x375 },     .{ 0x37E, 0x37E },      .{ 0x384, 0x385 },
+        .{ 0x387, 0x387 },     .{ 0x3F6, 0x3F6 },     .{ 0x482, 0x489 },      .{ 0x55A, 0x55F },
+        .{ 0x589, 0x58A },     .{ 0x58D, 0x58F },     .{ 0x591, 0x5C7 },      .{ 0x5F3, 0x5F4 },
+        .{ 0x600, 0x61F },     .{ 0x64B, 0x65F },     .{ 0x66A, 0x66D },      .{ 0x670, 0x670 },
+        .{ 0x6D4, 0x6D4 },     .{ 0x6D6, 0x6ED },     .{ 0x6FD, 0x6FE },      .{ 0x700, 0x70F },
+        .{ 0x711, 0x711 },     .{ 0x730, 0x74A },     .{ 0x7A6, 0x7B0 },      .{ 0x900, 0x903 },
+        .{ 0x93A, 0x93C },     .{ 0x93E, 0x94F },     .{ 0x951, 0x957 },      .{ 0x962, 0x965 },
+        .{ 0x970, 0x970 },     .{ 0x981, 0x983 },     .{ 0x9BC, 0x9BC },      .{ 0x9BE, 0x9CD },
+        .{ 0x9D7, 0x9D7 },     .{ 0x9E2, 0x9E3 },     .{ 0xA01, 0xA03 },      .{ 0xA3C, 0xA51 },
+        .{ 0xA70, 0xA71 },     .{ 0xA81, 0xA83 },     .{ 0xABC, 0xABC },      .{ 0xABE, 0xACD },
+        .{ 0xB01, 0xB03 },     .{ 0xB3C, 0xB3C },     .{ 0xB3E, 0xB57 },      .{ 0xBBE, 0xBCD },
+        .{ 0xC00, 0xC04 },     .{ 0xC3E, 0xC56 },     .{ 0xC81, 0xC83 },      .{ 0xCBC, 0xCBC },
+        .{ 0xCBE, 0xCD6 },     .{ 0xD00, 0xD03 },     .{ 0xD3E, 0xD57 },      .{ 0xE31, 0xE31 },
+        .{ 0xE34, 0xE3A },     .{ 0xE3F, 0xE3F },     .{ 0xE47, 0xE4F },      .{ 0xEB1, 0xEB1 },
+        .{ 0xEB4, 0xEBC },     .{ 0xEC8, 0xECE },     .{ 0xF01, 0xF17 },      .{ 0xF3A, 0xF3F },
+        .{ 0xF71, 0xF87 },     .{ 0x102B, 0x103E },   .{ 0x104A, 0x104F },    .{ 0x10FB, 0x10FB },
+        .{ 0x1360, 0x1368 },   .{ 0x16EB, 0x16ED },   .{ 0x17B4, 0x17D6 },    .{ 0x1800, 0x180F },
+        .{ 0x1AB0, 0x1AFF },   .{ 0x1DC0, 0x1DFF },   .{ 0x1FBD, 0x1FBD },    .{ 0x1FBF, 0x1FC1 },
+        .{ 0x1FCD, 0x1FCF },   .{ 0x1FDD, 0x1FDF },   .{ 0x1FED, 0x1FEF },    .{ 0x1FFD, 0x1FFE },
         // General punctuation, super/subscript signs, currency, combining for symbols
-        .{ 0x200B, 0x2027 },     .{ 0x2030, 0x205E },     .{ 0x2060, 0x206F },     .{ 0x207A, 0x207E },
-        .{ 0x208A, 0x208E },     .{ 0x20A0, 0x20FF },
+        .{ 0x200B, 0x2027 },   .{ 0x2030, 0x205E },   .{ 0x2060, 0x206F },    .{ 0x207A, 0x207E },
+        .{ 0x208A, 0x208E },   .{ 0x20A0, 0x20FF },
         // Letterlike symbols, arrows, misc technical, geometric shapes, dingbats
-        .{ 0x2100, 0x2101 },     .{ 0x2103, 0x2106 },     .{ 0x2108, 0x2109 },     .{ 0x2114, 0x2114 },
-        .{ 0x2116, 0x2118 },     .{ 0x211E, 0x2123 },     .{ 0x2125, 0x2125 },     .{ 0x2127, 0x2127 },
-        .{ 0x2129, 0x2129 },     .{ 0x212E, 0x212E },     .{ 0x213A, 0x213B },     .{ 0x2140, 0x2144 },
-        .{ 0x214A, 0x214D },     .{ 0x214F, 0x214F },     .{ 0x218A, 0x245F },     .{ 0x249C, 0x24E9 },
-        .{ 0x2500, 0x2775 },     .{ 0x2794, 0x2BFF },     .{ 0x2CE5, 0x2CEA },     .{ 0x2CF9, 0x2CFF },
-        .{ 0x2DE0, 0x2E7F },     .{ 0x2E80, 0x2FFF },     .{ 0x3001, 0x3004 },     .{ 0x3008, 0x3020 },
-        .{ 0x302A, 0x3030 },     .{ 0x3036, 0x3037 },     .{ 0x303D, 0x303F },     .{ 0x3099, 0x309C },
-        .{ 0x30A0, 0x30A0 },     .{ 0x30FB, 0x30FB },     .{ 0x3190, 0x3191 },     .{ 0x3196, 0x319F },
-        .{ 0x31C0, 0x31E3 },     .{ 0x3200, 0x321E },     .{ 0x322A, 0x3247 },     .{ 0x3250, 0x3250 },
-        .{ 0x3260, 0x327F },     .{ 0x328A, 0x32B0 },     .{ 0x32C0, 0x33FF },     .{ 0x4DC0, 0x4DFF },
-        .{ 0xA490, 0xA4C6 },     .{ 0xA4FE, 0xA4FF },     .{ 0xA60D, 0xA60F },     .{ 0xA66F, 0xA67E },
-        .{ 0xA69E, 0xA69F },     .{ 0xA6F0, 0xA6F7 },     .{ 0xA700, 0xA716 },     .{ 0xA720, 0xA721 },
-        .{ 0xA789, 0xA78A },     .{ 0xA802, 0xA802 },     .{ 0xA806, 0xA806 },     .{ 0xA80B, 0xA80B },
-        .{ 0xA823, 0xA82B },     .{ 0xA874, 0xA877 },     .{ 0xA880, 0xA881 },     .{ 0xA8B4, 0xA8C5 },
-        .{ 0xA8CE, 0xA8CF },     .{ 0xA8E0, 0xA8F1 },     .{ 0xA8F8, 0xA8FA },     .{ 0xA8FC, 0xA8FC },
-        .{ 0xE000, 0xF8FF },     .{ 0xFB1E, 0xFB1E },     .{ 0xFB29, 0xFB29 },     .{ 0xFD3E, 0xFD3F },
-        .{ 0xFDFC, 0xFDFF },     .{ 0xFE00, 0xFE6F },     .{ 0xFEFF, 0xFEFF },     .{ 0xFF01, 0xFF0F },
-        .{ 0xFF1A, 0xFF20 },     .{ 0xFF3B, 0xFF40 },     .{ 0xFF5B, 0xFF65 },     .{ 0xFFE0, 0xFFFD },
-        .{ 0x16FE0, 0x16FE4 },   .{ 0x1BC9D, 0x1BC9F },   .{ 0x1D000, 0x1D245 },   .{ 0x1D360, 0x1D378 },
-        .{ 0x1DA9F, 0x1DAAF },   .{ 0x1F000, 0x1F0FF },   .{ 0x1F10D, 0x1FBFF },   .{ 0xE0000, 0xE01EF },
-        .{ 0xF0000, 0x10FFFF },
+          .{ 0x2100, 0x2101 },    .{ 0x2103, 0x2106 },
+        .{ 0x2108, 0x2109 },   .{ 0x2114, 0x2114 },   .{ 0x2116, 0x2118 },    .{ 0x211E, 0x2123 },
+        .{ 0x2125, 0x2125 },   .{ 0x2127, 0x2127 },   .{ 0x2129, 0x2129 },    .{ 0x212E, 0x212E },
+        .{ 0x213A, 0x213B },   .{ 0x2140, 0x2144 },   .{ 0x214A, 0x214D },    .{ 0x214F, 0x214F },
+        .{ 0x218A, 0x245F },   .{ 0x249C, 0x24E9 },   .{ 0x2500, 0x2775 },    .{ 0x2794, 0x2BFF },
+        .{ 0x2CE5, 0x2CEA },   .{ 0x2CF9, 0x2CFF },   .{ 0x2DE0, 0x2E7F },    .{ 0x2E80, 0x2FFF },
+        .{ 0x3001, 0x3004 },   .{ 0x3008, 0x3020 },   .{ 0x302A, 0x3030 },    .{ 0x3036, 0x3037 },
+        .{ 0x303D, 0x303F },   .{ 0x3099, 0x309C },   .{ 0x30A0, 0x30A0 },    .{ 0x30FB, 0x30FB },
+        .{ 0x3190, 0x3191 },   .{ 0x3196, 0x319F },   .{ 0x31C0, 0x31E3 },    .{ 0x3200, 0x321E },
+        .{ 0x322A, 0x3247 },   .{ 0x3250, 0x3250 },   .{ 0x3260, 0x327F },    .{ 0x328A, 0x32B0 },
+        .{ 0x32C0, 0x33FF },   .{ 0x4DC0, 0x4DFF },   .{ 0xA490, 0xA4C6 },    .{ 0xA4FE, 0xA4FF },
+        .{ 0xA60D, 0xA60F },   .{ 0xA66F, 0xA67E },   .{ 0xA69E, 0xA69F },    .{ 0xA6F0, 0xA6F7 },
+        .{ 0xA700, 0xA716 },   .{ 0xA720, 0xA721 },   .{ 0xA789, 0xA78A },    .{ 0xA802, 0xA802 },
+        .{ 0xA806, 0xA806 },   .{ 0xA80B, 0xA80B },   .{ 0xA823, 0xA82B },    .{ 0xA874, 0xA877 },
+        .{ 0xA880, 0xA881 },   .{ 0xA8B4, 0xA8C5 },   .{ 0xA8CE, 0xA8CF },    .{ 0xA8E0, 0xA8F1 },
+        .{ 0xA8F8, 0xA8FA },   .{ 0xA8FC, 0xA8FC },   .{ 0xE000, 0xF8FF },    .{ 0xFB1E, 0xFB1E },
+        .{ 0xFB29, 0xFB29 },   .{ 0xFD3E, 0xFD3F },   .{ 0xFDFC, 0xFDFF },    .{ 0xFE00, 0xFE6F },
+        .{ 0xFEFF, 0xFEFF },   .{ 0xFF01, 0xFF0F },   .{ 0xFF1A, 0xFF20 },    .{ 0xFF3B, 0xFF40 },
+        .{ 0xFF5B, 0xFF65 },   .{ 0xFFE0, 0xFFFD },   .{ 0x16FE0, 0x16FE4 },  .{ 0x1BC9D, 0x1BC9F },
+        .{ 0x1D000, 0x1D245 }, .{ 0x1D360, 0x1D378 }, .{ 0x1DA9F, 0x1DAAF },  .{ 0x1F000, 0x1F0FF },
+        .{ 0x1F10D, 0x1FBFF }, .{ 0xE0000, 0xE01EF }, .{ 0xF0000, 0x10FFFF },
     })) return .other;
     return .letter;
 }
@@ -1140,4 +1223,95 @@ test "encodeSpm O(N log N) priority queue matches O(N^2) reference and tie-break
     }
 
     try std.testing.expectEqualSlices(u32, expected.items, got.items);
+}
+
+test "Tokenizer guards out-of-range piece, invalid UTF-8 step, and SPM leading special token" {
+    const gpa = std.testing.allocator;
+
+    const pieces = [_][]const u8{ "<s>", "\u{2581}Hello", "\u{2581}", "Hello", "x" };
+    const types = [_]TokType{ .control, .normal, .normal, .normal, .byte };
+    var scores = [_]f32{ 0.0, 2.0, 0.0, 0.5, 0.0 };
+    var map: std.StringHashMapUnmanaged(u32) = .empty;
+    defer map.deinit(gpa);
+    for (pieces, 0..) |p, idx| try map.put(gpa, p, @intCast(idx));
+
+    var tok: Tokenizer = .{
+        .kind = .spm,
+        .vocab = &pieces,
+        .types = @constCast(&types),
+        .scores = &scores,
+        .map = map,
+        .piece_off = &.{},
+        .piece_buf = &.{},
+        .specials = &.{},
+        .eog = &.{},
+        .add_space_prefix = true,
+    };
+    tok.byte_tok['H'] = 3;
+    tok.byte_tok['e'] = 3;
+    tok.byte_tok['l'] = 3;
+    tok.byte_tok['o'] = 3;
+    // Wait: test single-char merge "\u{2581}" (id 2) + "a" -> "\u{2581}a" (id 1) directly
+    try tok.buildPieces(gpa);
+    defer gpa.free(tok.piece_off);
+    defer gpa.free(tok.piece_buf);
+    try tok.buildSpecials(gpa);
+    defer gpa.free(tok.specials);
+
+    // Padded vocab ID beyond vocab.len returns "" cleanly
+    try std.testing.expectEqualStrings("", tok.piece(999999));
+
+    // Leading special token suppresses add_space_prefix for following text
+    var map2: std.StringHashMapUnmanaged(u32) = .empty;
+    defer map2.deinit(gpa);
+    const spm_p = [_][]const u8{ "<s>", "\u{2581}a", "\u{2581}", "a", "<|special|>", "<|s" };
+    const spm_t = [_]TokType{ .control, .normal, .normal, .normal, .control, .normal };
+    var spm_s = [_]f32{ 0.0, 5.0, 0.0, 0.0, 0.0, 0.0 };
+    for (spm_p, 0..) |p, idx| try map2.put(gpa, p, @intCast(idx));
+    var spm_tok: Tokenizer = .{
+        .kind = .spm,
+        .vocab = &spm_p,
+        .types = @constCast(&spm_t),
+        .scores = &spm_s,
+        .map = map2,
+        .piece_off = &.{},
+        .piece_buf = &.{},
+        .specials = &.{},
+        .eog = &.{},
+        .bos = 5,
+        .add_bos = true,
+        .add_space_prefix = true,
+    };
+    try spm_tok.buildSpecials(gpa);
+    defer gpa.free(spm_tok.specials);
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    try spm_tok.encode(gpa, "<s>a", false, true, &ids);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 3 }, ids.items);
+
+    // Non-normal tokens are excluded from normalTokenId
+    try std.testing.expectEqual(@as(?u32, null), spm_tok.normalTokenId("<s>"));
+    try std.testing.expectEqual(@as(?u32, 3), spm_tok.normalTokenId("a"));
+
+    // appendBosIfNeeded emits BOS when text starts with BOS literal that does not match special BOS
+    ids.clearRetainingCapacity();
+    try spm_tok.appendBosIfNeeded(gpa, "<|special|>", true, &ids);
+    try std.testing.expectEqualSlices(u32, &.{5}, ids.items);
+
+    // appendBosIfNeeded skips BOS only when matchSpecial matches the exact BOS token under parse_special
+    spm_tok.bos = 0;
+    ids.clearRetainingCapacity();
+    try spm_tok.appendBosIfNeeded(gpa, "<s>hi", false, &ids);
+    try std.testing.expectEqualSlices(u32, &.{0}, ids.items);
+    ids.clearRetainingCapacity();
+    try spm_tok.appendBosIfNeeded(gpa, "<s>hi", true, &ids);
+    try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+
+    // Invalid UTF-8 byte followed by valid ASCII does not swallow the ASCII byte
+    var cps: std.ArrayList(Cp) = .empty;
+    defer cps.deinit(gpa);
+    try decodeCps(gpa, "\xC3a", &cps);
+    try std.testing.expectEqual(@as(usize, 2), cps.items.len);
+    try std.testing.expectEqual(@as(u21, 0xFFFD), cps.items[0].cp);
+    try std.testing.expectEqual(@as(u21, 'a'), cps.items[1].cp);
 }

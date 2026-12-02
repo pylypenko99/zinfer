@@ -127,13 +127,13 @@ pub const Sampler = struct {
         // R[k] is s.history[(cur_pos -% k) & (max_history - 1)].
         // z[i] is the length of common prefix between R[0..] and R[i..].
         // This runs in exact linear time O(L) without dynamic allocations.
-        var z: [max_history]usize = undefined;
+        var z: [max_history]u16 = undefined;
         z[0] = 0;
         var l: usize = 0;
         var r: usize = 0;
         for (1..L) |i| {
             if (i <= r) {
-                z[i] = @min(r - i + 1, z[i - l]);
+                z[i] = @intCast(@min(r - i + 1, z[i - l]));
             } else {
                 z[i] = 0;
             }
@@ -197,7 +197,8 @@ pub const Sampler = struct {
         if (logits.len == 0) return .{ .tok = 0, .margin = 0 };
         s.applyPenalty(logits);
         s.applyDry(logits);
-        if (!(s.p.temp > 0)) return argmaxWithMargin(logits);
+        const inv_t = 1.0 / s.p.temp;
+        if (!(s.p.temp > 0) or !std.math.isFinite(inv_t)) return argmaxWithMargin(logits);
 
         // Top-k via a small sorted buffer (descending).
         var n: usize = 0;
@@ -206,9 +207,11 @@ pub const Sampler = struct {
         var fast_margin: ?f32 = null;
         var dropped_exp: f32 = 0;
         if (k == logits.len) {
-            var use_fast_minp = false;
+            const need_min_p_filter = s.p.min_p > 0.0 and s.p.min_p <= 1.0 and std.math.isFinite(s.p.min_p);
+            const need_top_p = s.p.top_p < 1.0;
+            var use_fast_scan = false;
             var mx_scan: f32 = -std.math.inf(f32);
-            if (s.p.min_p > 0.0 and s.p.min_p <= 1.0 and std.math.isFinite(s.p.min_p)) {
+            if (need_min_p_filter or need_top_p) {
                 var second_mx: f32 = -std.math.inf(f32);
                 var n_finite: usize = 0;
                 var has_pos_inf = false;
@@ -228,17 +231,16 @@ pub const Sampler = struct {
                     }
                 }
                 if (!has_pos_inf and n_finite > 0) {
-                    use_fast_minp = true;
+                    use_fast_scan = true;
                     fast_margin = if (n_finite >= 2) mx_scan - second_mx else 10.0;
                 }
             }
-            if (use_fast_minp) {
-                const min_thresh = mx_scan + @log(s.p.min_p) - 1e-5;
+            if (use_fast_scan) {
                 const cut_exp = mx_scan - 20.0;
-                const need_top_p = s.p.top_p < 1.0;
+                const thresh = if (need_min_p_filter) @max(mx_scan + @log(s.p.min_p) - 1e-5, cut_exp - 1e-5) else cut_exp;
                 for (logits, 0..) |v, i| {
                     if (std.math.isNan(v) or v <= -std.math.inf(f32)) continue;
-                    if (v >= min_thresh) {
+                    if (v >= thresh) {
                         s.cand[n] = .{ .id = @intCast(i), .v = v };
                         n += 1;
                     } else if (need_top_p and v > cut_exp) {
@@ -274,29 +276,77 @@ pub const Sampler = struct {
         const c = s.cand[0..n];
         const margin: f32 = fast_margin orelse if (n >= 2) mx - c[1].v else 10.0;
 
-        // top-p, then min-p, on untempered probabilities (relative to the top one).
+        // Apply min_p logit cutoff (equivalent to exp(v - mx) >= min_p) once before @exp.
         var keep = n;
         if (s.p.top_p < 1) {
-            var total: f32 = dropped_exp;
-            for (c) |e| total += @exp(e.v - mx);
+            var total_p: f32 = dropped_exp;
+            if (inv_t == 1.0) {
+                for (c) |*e| {
+                    const p = @exp(e.v - mx);
+                    e.v = p;
+                    total_p += p;
+                }
+                var acc: f32 = 0;
+                for (c, 0..) |e, i| {
+                    acc += e.v;
+                    if (acc >= s.p.top_p * total_p) {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                if (s.p.min_p > 0) {
+                    for (c[0..keep], 0..) |e, i| if (e.v < s.p.min_p) {
+                        keep = @max(i, 1);
+                        break;
+                    };
+                }
+                var total: f32 = 0;
+                for (c[0..keep]) |e| total += e.v;
+                // Jump straight to XTC / draw since e.v already holds exp((v - mx) * 1.0).
+                var start_idx: usize = 0;
+                if (s.p.xtc_probability > 0.0 and s.p.xtc_threshold > 0.0 and s.p.xtc_threshold <= 0.5 and keep >= 2 and total > 0.0) {
+                    if (s.rng.random().float(f32) < s.p.xtc_probability) {
+                        const inv_tot = 1.0 / total;
+                        var pos_last: usize = 0;
+                        for (c[0..keep], 0..) |e, i| {
+                            if (e.v * inv_tot >= s.p.xtc_threshold) pos_last = i else break;
+                        }
+                        const min_keep = @max(1, s.p.xtc_min_keep);
+                        if (keep - pos_last >= min_keep and pos_last > 0) {
+                            start_idx = pos_last;
+                            total = 0;
+                            for (c[start_idx..keep]) |e| total += e.v;
+                        }
+                    }
+                }
+                var r = s.rng.random().float(f32) * total;
+                var last_pos: u32 = c[start_idx].id;
+                for (c[start_idx..keep]) |e| {
+                    if (e.v > 0) last_pos = e.id;
+                    r -= e.v;
+                    if (r <= 0 and e.v > 0) return .{ .tok = e.id, .margin = margin };
+                }
+                return .{ .tok = last_pos, .margin = margin };
+            }
+            for (c) |e| total_p += @exp(e.v - mx);
             var acc: f32 = 0;
             for (c, 0..) |e, i| {
                 acc += @exp(e.v - mx);
-                if (acc >= s.p.top_p * total) {
+                if (acc >= s.p.top_p * total_p) {
                     keep = i + 1;
                     break;
                 }
             }
         }
         if (s.p.min_p > 0) {
-            for (c[0..keep], 0..) |e, i| if (@exp(e.v - mx) < s.p.min_p) {
+            const min_logit = mx + @log(s.p.min_p);
+            for (c[0..keep], 0..) |e, i| if (e.v < min_logit) {
                 keep = @max(i, 1);
                 break;
             };
         }
 
         // Temperature on the survivors, then draw.
-        const inv_t = 1.0 / s.p.temp;
         var total: f32 = 0;
         for (c[0..keep]) |*e| {
             e.v = @exp((e.v - mx) * inv_t);
@@ -448,14 +498,15 @@ pub const PromptLookup = struct {
     pub fn buildTree(history: []const u32, max_k: usize, tree: *CandidateTree) void {
         tree.count = 0;
         if (history.len < 2 or max_k == 0) return;
+        const min_start = if (history.len > 4096) history.len - 4096 else 0;
 
-        // 1. Try 4-gram match across all historical occurrences
+        // 1. Try 4-gram match across recent historical occurrences
         if (history.len >= 5) {
             const target = history[history.len - 4 ..][0..4];
             const search_len = history.len - 4;
             var idx: usize = search_len;
             var matches: usize = 0;
-            while (idx > 0 and matches < 8) {
+            while (idx > min_start and matches < 8) {
                 idx -= 1;
                 if (std.mem.eql(u32, history[idx .. idx + 4], target)) {
                     const start = idx + 4;
@@ -475,7 +526,7 @@ pub const PromptLookup = struct {
             const search_len = history.len - 3;
             var idx: usize = search_len;
             var matches: usize = 0;
-            while (idx > 0 and matches < 8) {
+            while (idx > min_start and matches < 8) {
                 idx -= 1;
                 if (std.mem.eql(u32, history[idx .. idx + 3], target)) {
                     const start = idx + 3;
@@ -495,7 +546,7 @@ pub const PromptLookup = struct {
             const search_len = history.len - 2;
             var idx: usize = search_len;
             var matches: usize = 0;
-            while (idx > 0 and matches < 8) {
+            while (idx > min_start and matches < 8) {
                 idx -= 1;
                 if (std.mem.eql(u32, history[idx .. idx + 2], target)) {
                     const start = idx + 2;
@@ -515,7 +566,7 @@ pub const PromptLookup = struct {
             const search_len = history.len - 1;
             var idx: usize = search_len;
             var matches: usize = 0;
-            while (idx > 0 and matches < 8) {
+            while (idx > min_start and matches < 8) {
                 idx -= 1;
                 if (history[idx] == last_tok and idx + 1 < history.len) {
                     const avail = @min(@min(max_k, 2), history.len - (idx + 1));
@@ -564,13 +615,11 @@ test "PromptLookup buildTree finds multiple candidate branches and ranks frequen
     // branch [8, 9] occurs once
     // branch [3, 4] occurs twice
     const hist = [_]u32{
-        1, 2, 8, 9,
-        100, 200,
-        1, 2, 3, 4,
-        300, 400,
-        1, 2, 3, 4,
-        500,
-        1, 2,
+        1,   2,   8,   9,
+        100, 200, 1,   2,
+        3,   4,   300, 400,
+        1,   2,   3,   4,
+        500, 1,   2,
     };
     var tree = CandidateTree.init();
     PromptLookup.buildTree(&hist, 4, &tree);
@@ -652,7 +701,7 @@ pub fn argmaxWithMargin(x: []const f32) SampleResult {
 
     inline for (0..8) |j| {
         const v0 = max0[j];
-        if (v0 > best_val) {
+        if (v0 > best_val or (v0 == best_val and idx0[j] < best_idx)) {
             second_val = best_val;
             best_val = v0;
             best_idx = idx0[j];
@@ -660,9 +709,10 @@ pub fn argmaxWithMargin(x: []const f32) SampleResult {
             second_val = v0;
         }
         if (sec0[j] > second_val) second_val = sec0[j];
-
+    }
+    inline for (0..8) |j| {
         const v1 = max1[j];
-        if (v1 > best_val) {
+        if (v1 > best_val or (v1 == best_val and idx1[j] < best_idx)) {
             second_val = best_val;
             best_val = v1;
             best_idx = idx1[j];
@@ -990,5 +1040,41 @@ test "Sampler fast min_p pre-filter with top_k == 0 matches full-sort reference"
             try std.testing.expectEqual(expected_tok, got.tok);
             try std.testing.expectEqual(ref_margin, got.margin);
         }
+    }
+
+    // Subnormal tiny positive temp falls back cleanly to argmax instead of 0.0 * +inf = NaN
+    {
+        var smp = try Sampler.init(gpa, 16, .{ .temp = 1e-40, .top_k = 0 });
+        defer smp.deinit(gpa);
+        var l: [16]f32 = @splat(-5.0);
+        l[11] = 2.5;
+        const r = smp.sampleWithMargin(&l);
+        try std.testing.expectEqual(@as(u32, 11), r.tok);
+        try std.testing.expect(std.math.isFinite(r.margin));
+    }
+
+    // SIMD argmaxWithMargin breaks exact ties by lowest index and yields zero margin across lanes
+    {
+        var l: [20]f32 = @splat(-1.0);
+        l[1] = 5.0;
+        l[8] = 5.0;
+        const r = argmaxWithMargin(&l);
+        try std.testing.expectEqual(@as(u32, 1), r.tok);
+        try std.testing.expectEqual(@as(f32, 0.0), r.margin);
+
+        var l2: [24]f32 = @splat(-2.0);
+        l2[7] = 6.0;
+        l2[0] = 5.5;
+        l2[9] = 6.0;
+        const r2 = argmaxWithMargin(&l2);
+        try std.testing.expectEqual(@as(u32, 7), r2.tok);
+        try std.testing.expectEqual(@as(f32, 0.0), r2.margin);
+
+        var l3: [24]f32 = @splat(-2.0);
+        l3[0] = 6.0;
+        l3[9] = 6.0;
+        const r3 = argmaxWithMargin(&l3);
+        try std.testing.expectEqual(@as(u32, 0), r3.tok);
+        try std.testing.expectEqual(@as(f32, 0.0), r3.margin);
     }
 }

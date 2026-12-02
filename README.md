@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#архітектура)
 [![Speedup](https://img.shields.io/badge/vs%20llama.cpp-+20%E2%80%9350%25-success)](#швидкість-і-бенчмарки)
-[![Tests](https://img.shields.io/badge/Tests-47%2F47%20passing-brightgreen)](#тестування)
+[![Tests](https://img.shields.io/badge/Tests-67%2F67%20passing-brightgreen)](#тестування)
 
 [**Українська**](README.md) · [**English**](README.en.md) · [**Науковий роудмап**](ROADMAP.md)
 
@@ -50,14 +50,14 @@
 ## 🚀 Ключові можливості
 
 * 🚫 **Нуль залежностей:** Жодних C/C++ бібліотек, навіть без libc. Повна бінарна портативність та захист від вразливостей.
-* ⚡ **x8-інтерлівінг ваг:** Спеціальний формат пам'яті матриць, що дозволяє інструкції `vpmaddubsw` обчислювати 8 результатів одночасно без горизонтальних редукцій.
+* ⚡ **x8-інтерлівінг ваг та SIMD/VNNI:** Спеціальний формат пам'яті матриць (включно з `Q2_K`/`Q3_K` та `Q4_0`–`Q6_K`/`Q8_0`), що дозволяє AVX2 (`vpmaddubsw`, `vpmaddwd`, `vpsignb`) та VNNI (`vpdpbusd`) обчислювати 8 результатів одночасно на Linux і Windows без горизонтальних редукцій.
 * 🧠 **Широка підтримка архітектур:**
   * **Google Gemma 4:** Повна підтримка PLE (gated residuals), дуального RoPE (SWA / Global), нормалізацій та shared KV-шарів.
   * **Google Gemma 3:** 270M–27B, FunctionGemma, GeGLU, sandwich norms, QK-norm.
   * **Liquid LFM-2, LFM-2.5, LFM-3:** Гібридні шари short-conv + GQA, sandwich norms, SWA.
   * **Llama 2 / Llama 3.x / Mistral / TinyLlama:** Повний стек LLaMA з `rope_freqs`.
   * **Qwen 2 / Qwen 3:** Повна підтримка think-блоків (`--no-think`).
-  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B, DeepSeek-V2 з паралельною маршрутизацією через пул потоків.
+  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B з паралельною CSR-маршрутизацією (DeepSeek MLA наразі в розробці).
 * 📦 **Екстремальне стиснення KV-кешу:**
   * **q2_k (Гібридний 2-бітний QuaRot):** 2-бітний $K$ + 4-бітний $V$ з FWHT-обертанням. **4.57× економія пам'яті** з відмінною збереженістю уваги (косинусна схожість **0.9822**).
   * **q2_0 (Чистий 2-бітний):** 6.4× компресія пам'яті.
@@ -75,8 +75,8 @@
   * Attention Sinks (4 постійні початкові токени) для нескінченної розмови без виходу за межі пам'яті.
   * Динамічний NTK-aware RoPE для роботи з контекстами, довшими за тренувальні.
 * 🖥️ **OpenAI-сумісний HTTP сервер:**
-  * Ендпоінти `/v1/chat/completions` та `/v1/responses` для легкої інтеграції в Open WebUI, Ollama, LangChain.
-  * Персистентний префіксний KV-кеш та SSE-стрімінг.
+  * Ендпоінти `/v1/chat/completions`, `/v1/completions` та `/v1/responses` (`instructions`, `max_completion_tokens`, `model`/`created`, UTF-8 санітизація, `Expect: 100-continue`).
+  * Ізольована від prompt-injection токенізація чат-шаблонів (`chat.zig`), персистентний префіксний KV-кеш та SSE-стрімінг.
 
 ---
 
@@ -97,7 +97,7 @@ zig build -Doptimize=fast
 # Крос-компіляція під Windows (автономний .exe без зовнішніх бібліотек)
 zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Запуск набору 47 автоматичних юніт-тестів
+# Запуск набору 70 автоматичних юніт-тестів
 zig test -Osafe -mcpu=native src/tests.zig
 ```
 
@@ -204,17 +204,27 @@ curl http://localhost:8080/v1/chat/completions \
 src/
 ├── main.zig        # Точка входу CLI, чат-цикл, бенчмарк-раннер
 ├── server.zig      # Zero-libc HTTP сервер (OpenAI API, SSE стрімінг)
-├── model.zig       # Основна структура трансформера (Model, State, forwardBatch)
-├── attention.zig   # FlashAttention, квантизація KV-кешу, FWHT, PMM ядра
+├── chat.zig        # Рендеринг чат-шаблонів та сегментована токенізація (захист від ін'єкцій)
+├── loader.zig      # Завантаження GGUF, матеріалізація та x8-репакінг ваг
+├── model.zig       # Стан виконання (State), attention/short-conv та forwardBatch
+├── matmul.zig      # Буфери активацій, паралельний matmul/FFN dispatch та RMSNorm ядра
+├── moe.zig         # Mixture-of-Experts (CSR-бакетінг, роутинг, спільні експерти)
+├── lm_head.zig     # Двоетапний coarse-to-fine прунінг словника та softcap
+├── kv_quant.zig    # Квантизація KV-кешу, FWHT, PMM оцінювач та пакування тайлів
+├── attention.zig   # FlashAttention, 2/4/8-бітні ядра уваги
 ├── ffn.zig         # Активації (SiLU, GeLU), SwiGLU, MoE top-K routing
 ├── rope.zig        # Обчислення частот RoPE, NTK-масштабування, 2D rotary embedding
-├── repack.zig      # x8 інтерлівінг ваг матриць, SIMD GEMM/GEMV ядра
-├── quant.zig       # Блочне квантування (Q4_0..Q6_K, Q8_0, Q8_K)
+├── repack.zig      # x8 інтерлівінг ваг матриць (Q2_K..Q8_0), SIMD GEMM/GEMV ядра
+├── quant.zig       # Блочне квантування та VNNI/AVX2 добутки (Q2_K..Q6_K, Q8_0, Q8_K)
+├── config.zig      # Парсинг метаданих архітектури GGUF
+├── gguf.zig        # Парсер бінарного формату GGUF
 ├── pool.zig        # Безсистемний тред-пул з двофазним очікуванням (spin + futex)
+├── platform.zig    # Системні виклики Linux/Windows (mmap, madvise, hugepages, sockets)
 ├── gen.zig         # Генератор токенів, адаптивний Tree Speculation контролер
-├── sampler.zig     # SIMD argmax, температурний семплер, top-k/top-p, min-p
+├── grammar.zig     # FSM-валідатор JSON для маскування логітів
+├── sampler.zig     # SIMD argmax, температура, top-k/top-p, min-p, DRY, XTC
 ├── tokenizer.zig   # Byte-BPE / SentencePiece з min-heap чергою та Unicode
-└── tests.zig       # Комплексний набір юніт-тестів (47 тестів)
+└── tests.zig       # Комплексний набір юніт-тестів (70 тестів)
 ```
 
 ---
@@ -223,11 +233,11 @@ src/
 
 Коректність обчислень регулярно звіряється токен-у-токен:
 * Жадібний вивід (`--temp 0`) збігається з `llama.cpp` на моделях Llama-3.2, Gemma 4, Qwen3 та LFM3.
-* Всі 47 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, злиття BPE та квантизацію:
+* Всі 70 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, Q2_K/Q3_K x8 репакінг, чат-шаблони, HTTP/SSE валідацію, злиття BPE та квантизацію:
 
 ```sh
 $ zig test -Osafe -mcpu=native src/tests.zig
-All 47 tests passed.
+All 70 tests passed.
 ```
 
 ---

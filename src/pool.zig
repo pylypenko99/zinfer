@@ -149,9 +149,9 @@ pub const Pool = struct {
     nth: usize,
     job: Job = undefined,
     gen: Atomic(u32) = .init(0),
+    quit: bool = false,
     done: Atomic(u32) align(std.atomic.cache_line) = .init(0),
     sleepers: Atomic(u32) align(std.atomic.cache_line) = .init(0),
-    quit: bool = false,
     cpu_map: []usize,
 
     pub fn create(gpa: std.mem.Allocator, io: std.Io, nth: usize, pin: bool) !*Pool {
@@ -160,8 +160,8 @@ pub const Pool = struct {
         errdefer gpa.destroy(self);
         const threads = try gpa.alloc(std.Thread, nth - 1);
         errdefer gpa.free(threads);
-        const cpu_map = try gpa.alloc(usize, nth);
-        errdefer gpa.free(cpu_map);
+        const cpu_map: []usize = if (pin) try gpa.alloc(usize, nth) else &.{};
+        errdefer if (pin) gpa.free(cpu_map);
         self.* = .{
             .io = io,
             .threads = threads,
@@ -169,12 +169,13 @@ pub const Pool = struct {
             .cpu_map = cpu_map,
         };
 
-        const topo = discoverTopology(io);
-        for (0..nth) |i| {
-            self.cpu_map[i] = if (topo.count > 0) topo.cpus[i % topo.count] else i;
+        if (pin) {
+            const topo = discoverTopology(io);
+            for (0..nth) |i| {
+                self.cpu_map[i] = if (topo.count > 0) topo.cpus[i % topo.count] else i;
+            }
+            pinCurrentThread(self.cpu_map[0]);
         }
-
-        if (pin) pinCurrentThread(self.cpu_map[0]);
 
         var spawned: usize = 0;
         errdefer self.shutdown(spawned);
@@ -195,7 +196,7 @@ pub const Pool = struct {
     pub fn destroy(self: *Pool, gpa: std.mem.Allocator) void {
         self.shutdown(self.threads.len);
         gpa.free(self.threads);
-        gpa.free(self.cpu_map);
+        if (self.cpu_map.len > 0) gpa.free(self.cpu_map);
         gpa.destroy(self);
     }
 
@@ -236,7 +237,15 @@ pub const Pool = struct {
         if (self.sleepers.load(.seq_cst) != 0) self.io.futexWake(u32, &self.gen.raw, std.math.maxInt(u32));
         f(ctx, 0, self.nth);
         const want: u32 = @intCast(self.nth - 1);
-        while (self.done.load(.acquire) != want) std.atomic.spinLoopHint();
+        var wait_spins: usize = 0;
+        while (self.done.load(.acquire) != want) {
+            if (wait_spins < (1 << 12)) {
+                std.atomic.spinLoopHint();
+                wait_spins += 1;
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+        }
     }
 };
 

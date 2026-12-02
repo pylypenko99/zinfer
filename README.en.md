@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#architecture)
 [![Speedup](https://img.shields.io/badge/vs%20llama.cpp-+20%E2%80%9350%25-success)](#performance--benchmarks)
-[![Tests](https://img.shields.io/badge/Tests-47%2F47%20passing-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-67%2F67%20passing-brightgreen)](#testing)
 
 [**English**](README.en.md) · [**Українська**](README.md) · [**Scientific Roadmap**](ROADMAP.md)
 
@@ -50,14 +50,14 @@ Built without any dynamic or static runtime dependencies (`link_libc = false`), 
 ## 🚀 Key Features
 
 * 🚫 **Zero Dependencies:** No C/C++ libraries, not even `libc`. Clean binary portability and minimal attack surface.
-* ⚡ **x8-Interleaved Weight Repacking:** Proprietary memory packing layout allowing `vpmaddubsw` to produce 8 row dot-products concurrently with zero horizontal reductions.
+* ⚡ **x8-Interleaved Weight Repacking & SIMD/VNNI:** Proprietary memory packing layout (including `Q2_K`/`Q3_K` and `Q4_0`–`Q6_K`/`Q8_0`) allowing AVX2 (`vpmaddubsw`, `vpmaddwd`, `vpsignb`) and VNNI (`vpdpbusd`) to compute 8 row dot-products concurrently on Linux and Windows with zero horizontal reductions.
 * 🧠 **Comprehensive Architecture Support:**
   * **Google Gemma 4:** Full support for PLE (gated residuals), dual RoPE (SWA / Global), normalization layers, and shared KV projections.
   * **Google Gemma 3:** 270M–27B, FunctionGemma, GeGLU, sandwich norms, QK-norm.
   * **Liquid LFM-2, LFM-2.5, LFM-3:** Short-conv + GQA hybrid layers, sandwich norms, SWA.
   * **Llama 2 / 3 / 3.1 / 3.2 / Mistral / TinyLlama:** Full LLaMA stack with `rope_freqs`.
   * **Qwen 2 / Qwen 3:** Full support including reasoning think blocks (`--no-think`).
-  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B, DeepSeek-V2 with thread-pool expert routing.
+  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B with parallel CSR expert routing (DeepSeek MLA is currently WIP).
 * 📦 **Extreme KV Cache Compression:**
   * **q2_k (Hybrid 2-bit QuaRot):** 2-bit $K$ + 4-bit $V$ with FWHT rotation. **4.57× memory reduction** with excellent attention fidelity (cosine similarity **0.9822**).
   * **q2_0 (Pure 2-bit):** 6.4× memory compression.
@@ -75,8 +75,8 @@ Built without any dynamic or static runtime dependencies (`link_libc = false`), 
   * 4 Attention Sinks for infinite conversation context streaming.
   * Dynamic NTK-aware RoPE frequency scaling for handling extended context windows beyond training limits.
 * 🖥️ **OpenAI-Compatible HTTP Server:**
-  * Endpoints `/v1/chat/completions` and `/v1/responses` for out-of-the-box integration with Open WebUI, Ollama, and LangChain.
-  * Persistent prefix KV-cache and Server-Sent Events (SSE) streaming.
+  * Endpoints `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` (`instructions`, `max_completion_tokens`, `model`/`created`, UTF-8 JSON sanitization, `Expect: 100-continue`).
+  * Prompt-injection-safe segmented chat tokenization (`chat.zig`), persistent prefix KV-cache, and SSE streaming.
 
 ---
 
@@ -97,7 +97,7 @@ zig build -Doptimize=fast
 # Cross-compile for Windows (standalone .exe, zero dependencies)
 zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Run test suite (47 unit tests)
+# Run test suite (70 unit tests)
 zig test -Osafe -mcpu=native src/tests.zig
 ```
 
@@ -204,17 +204,27 @@ The codebase is split into modular components without cyclic dependencies:
 src/
 ├── main.zig        # CLI entry point, chat loop, benchmark runner
 ├── server.zig      # Zero-libc HTTP server (OpenAI API, SSE streaming)
-├── model.zig       # Core transformer model state and forwardBatch
-├── attention.zig   # FlashAttention, KV-cache quantization, FWHT, PMM kernels
+├── chat.zig        # Chat template renderer & prompt-injection-safe segmented tokenization
+├── loader.zig      # GGUF loading, weight materialization, and x8 repacking
+├── model.zig       # Transformer runtime State, attention/short-conv mixers, and forwardBatch
+├── matmul.zig      # Activation buffers, parallel matmul/FFN dispatch, and RMSNorm kernels
+├── moe.zig         # Mixture-of-Experts CSR bucketing, routing, and shared expert execution
+├── lm_head.zig     # Two-stage coarse-to-fine vocabulary pruning and parallel softcap
+├── kv_quant.zig    # KV-cache quantization, FWHT, PMM estimator, and tile packers
+├── attention.zig   # FlashAttention and 2/4/8-bit attention kernels
 ├── ffn.zig         # Activation functions (SiLU, GeLU), SwiGLU, MoE top-K routing
 ├── rope.zig        # RoPE frequency precomputation, NTK scaling, 2D rotary embedding
-├── repack.zig      # x8 matrix weight repacking, SIMD GEMM/GEMV microkernels
-├── quant.zig       # Block quantization types (Q4_0..Q6_K, Q8_0, Q8_K)
+├── repack.zig      # x8 matrix weight repacking (Q2_K..Q8_0), SIMD GEMM/GEMV microkernels
+├── quant.zig       # Block quantization & VNNI/AVX2 kernels (Q2_K..Q6_K, Q8_0, Q8_K)
+├── config.zig      # GGUF architecture metadata parser and validator
+├── gguf.zig        # Zero-copy binary GGUF reader
 ├── pool.zig        # Lock-free thread pool with two-phase spin/futex waiting
+├── platform.zig    # Linux/Windows OS primitives (mmap, madvise, hugepages, sockets)
 ├── gen.zig         # Autoregressive generation loop, Tree Speculation controller
-├── sampler.zig     # SIMD argmax, temperature, top-k/top-p, min-p sampler
+├── grammar.zig     # Zero-alloc FSM JSON validator for logit masking
+├── sampler.zig     # SIMD argmax, temperature, top-k/top-p, min-p, DRY, XTC
 ├── tokenizer.zig   # Byte-BPE / SentencePiece with min-heap priority queue & Unicode
-└── tests.zig       # Unified test runner (47 tests)
+└── tests.zig       # Unified test runner (70 tests)
 ```
 
 ---
@@ -223,11 +233,11 @@ src/
 
 Deterministic token-for-token verification is performed across architectures:
 * Greedy decoding (`--temp 0`) strictly matches `llama.cpp` on Llama-3.2, Gemma 4, Qwen3, and LFM3.
-* All 47 unit tests pass with zero warnings:
+* All 70 unit tests pass with zero warnings:
 
 ```sh
 $ zig test -Osafe -mcpu=native src/tests.zig
-All 47 tests passed.
+All 70 tests passed.
 ```
 
 ---

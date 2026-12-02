@@ -30,28 +30,33 @@ jobs:
 
       - name: Build AVX2 binary (x86_64-v3)
         run: |
-          zig build -Doptimize=fast -Dcpu=x86_64_v3
+          zig build -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
           mkdir -p release-assets
           cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx2
 
       - name: Build AVX-512 binary (x86_64-v4)
         run: |
-          zig build -Doptimize=fast -Dcpu=x86_64_v4
+          zig build -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
           cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx512
 
       - name: Build Portable Baseline binary (x86_64-baseline)
         run: |
-          zig build -Doptimize=fast -Dcpu=baseline
+          zig build -Doptimize=fast -Dcpu=baseline -Dstrip=true
           cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-baseline
+
+      - name: Build Windows Baseline binary
+        run: |
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=baseline -Dstrip=true
+          cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-baseline.exe
 
       - name: Build Windows AVX2 binary
         run: |
-          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
           cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx2.exe
 
       - name: Build Windows AVX-512 binary
         run: |
-          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
           cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx512.exe
 
       - name: Generate SHA256 Checksums

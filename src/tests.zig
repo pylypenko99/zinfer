@@ -7,6 +7,10 @@ test {
     _ = @import("kv_quant.zig");
     _ = @import("attention.zig");
     _ = @import("ffn.zig");
+    _ = @import("matmul.zig");
+    _ = @import("lm_head.zig");
+    _ = @import("moe.zig");
+    _ = @import("loader.zig");
     _ = @import("model.zig");
     _ = @import("tokenizer.zig");
     _ = @import("sampler.zig");

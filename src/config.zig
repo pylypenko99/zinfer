@@ -47,7 +47,9 @@ pub const Config = struct {
     n_experts_used: usize = 0,
     n_shared_experts: usize = 0,
     expert_feed_forward_length: usize = 0,
+    expert_shared_feed_forward_length: usize = 0,
     expert_weights_scale: f32 = 1.0,
+    norm_topk_prob: bool = true,
 };
 
 pub const LoadOptions = struct {
@@ -68,14 +70,18 @@ pub fn key(arch_prefix: []const u8, buf: []u8, comptime suffix: []const u8) []co
 
 fn arrayUint(a: gguf.Array, idx: usize) ?usize {
     return switch (a.elem) {
-        .i32 => @intCast(@max(0, a.item(i32, idx))),
-        .u32 => a.item(u32, idx),
-        .u64 => a.item(u64, idx),
-        .i64 => @intCast(@max(0, a.item(i64, idx))),
+        .i32 => std.math.cast(usize, @max(0, a.item(i32, idx))),
+        .u32 => std.math.cast(usize, a.item(u32, idx)),
+        .u64 => std.math.cast(usize, a.item(u64, idx)),
+        .i64 => std.math.cast(usize, @max(0, a.item(i64, idx))),
         .u16 => a.item(u16, idx),
         .u8 => a.item(u8, idx),
         else => null,
     };
+}
+
+fn castUint(v: u64) !usize {
+    return std.math.cast(usize, v) orelse error.InvalidConfig;
 }
 
 pub fn parse(file: *const gguf.File) !ParsedConfig {
@@ -92,10 +98,11 @@ pub fn parse(file: *const gguf.File) !ParsedConfig {
     var kb: [128]u8 = undefined;
     const req = struct {
         fn u(f: *const gguf.File, k: []const u8) !usize {
-            return @intCast(f.getUint(k) orelse {
+            const raw = f.getUint(k) orelse {
                 std.log.err("missing metadata key {s}", .{k});
                 return error.MissingMetadata;
-            });
+            };
+            return castUint(raw);
         }
     }.u;
 
@@ -117,40 +124,46 @@ pub fn parse(file: *const gguf.File) !ParsedConfig {
         }
         break :blk try req(file, k);
     };
+    if (ffn_dim == 0) return error.InvalidConfig;
 
-    const head_dim: usize = @intCast(file.getUint(key(arch_s, &kb, "attention.key_length")) orelse dim / n_heads);
-    const key_length_swa: usize = @intCast(file.getUint(key(arch_s, &kb, "attention.key_length_swa")) orelse head_dim);
+    const head_dim = try castUint(file.getUint(key(arch_s, &kb, "attention.key_length")) orelse dim / n_heads);
+    const key_length_swa = try castUint(file.getUint(key(arch_s, &kb, "attention.key_length_swa")) orelse head_dim);
     if (head_dim == 0 or key_length_swa == 0) return error.InvalidConfig;
 
-    var n_rot: usize = @intCast(file.getUint(key(arch_s, &kb, "rope.dimension_count")) orelse head_dim);
-    var n_rot_swa: usize = @intCast(file.getUint(key(arch_s, &kb, "rope.dimension_count_swa")) orelse key_length_swa);
+    const q_dim = std.math.mul(usize, n_heads, head_dim) catch return error.InvalidConfig;
+    const kv_dim = std.math.mul(usize, n_kv_heads, head_dim) catch return error.InvalidConfig;
+    _ = std.math.mul(usize, n_heads, key_length_swa) catch return error.InvalidConfig;
+    _ = std.math.mul(usize, n_kv_heads, key_length_swa) catch return error.InvalidConfig;
+
+    const n_rot = try castUint(file.getUint(key(arch_s, &kb, "rope.dimension_count")) orelse head_dim);
+    const n_rot_swa = try castUint(file.getUint(key(arch_s, &kb, "rope.dimension_count_swa")) orelse key_length_swa);
     var rope_scale: f32 = 1;
     if (file.getString(key(arch_s, &kb, "rope.scaling.type"))) |t| {
         if (std.mem.eql(u8, t, "linear")) {
-            rope_scale = @floatCast(1.0 / (file.getFloat(key(arch_s, &kb, "rope.scaling.factor")) orelse 1));
+            const factor: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "rope.scaling.factor")) orelse 1);
+            if (!(factor > 0) or !std.math.isFinite(factor)) return error.InvalidConfig;
+            rope_scale = 1.0 / factor;
         } else if (!std.mem.eql(u8, t, "none")) {
             std.log.warn("rope scaling '{s}' not implemented; long contexts may degrade", .{t});
         }
     }
 
-    const conv_kernel: usize = @intCast(file.getUint(key(arch_s, &kb, "shortconv.l_cache")) orelse 0);
-    const shared_kv_layers: usize = @intCast(file.getUint(key(arch_s, &kb, "attention.shared_kv_layers")) orelse 0);
+    const conv_kernel = try castUint(file.getUint(key(arch_s, &kb, "shortconv.l_cache")) orelse 0);
+    const shared_kv_layers = try castUint(file.getUint(key(arch_s, &kb, "attention.shared_kv_layers")) orelse 0);
     if (shared_kv_layers >= n_layers) return error.InvalidConfig;
-    if (arch == .gemma4) {
-        n_rot = @min(@as(usize, 128), head_dim);
-        n_rot_swa = @min(@as(usize, 256), key_length_swa);
-    }
 
-    const n_experts: usize = @intCast(file.getUint(key(arch_s, &kb, "expert_count")) orelse file.getUint("expert_count") orelse 0);
-    const n_experts_used: usize = @intCast(file.getUint(key(arch_s, &kb, "expert_used_count")) orelse file.getUint("expert_used_count") orelse @min(n_experts, 2));
-    const n_shared_experts: usize = @intCast(file.getUint(key(arch_s, &kb, "expert_shared_count")) orelse file.getUint("expert_shared_count") orelse 0);
-    const expert_feed_forward_length: usize = @intCast(file.getUint(key(arch_s, &kb, "expert_feed_forward_length")) orelse ffn_dim);
-    if (n_experts > 0 and (n_experts_used == 0 or n_experts_used > max_active_experts or expert_feed_forward_length == 0)) {
+    const n_experts = try castUint(file.getUint(key(arch_s, &kb, "expert_count")) orelse file.getUint("expert_count") orelse 0);
+    const n_experts_used = try castUint(file.getUint(key(arch_s, &kb, "expert_used_count")) orelse file.getUint("expert_used_count") orelse @min(n_experts, 2));
+    const n_shared_experts = try castUint(file.getUint(key(arch_s, &kb, "expert_shared_count")) orelse file.getUint("expert_shared_count") orelse 0);
+    const expert_feed_forward_length = try castUint(file.getUint(key(arch_s, &kb, "expert_feed_forward_length")) orelse ffn_dim);
+    const expert_shared_feed_forward_length = try castUint(file.getUint(key(arch_s, &kb, "expert_shared_feed_forward_length")) orelse ffn_dim);
+    if (n_experts > 0 and (n_experts_used == 0 or n_experts_used > n_experts or n_experts_used > max_active_experts or expert_feed_forward_length == 0 or expert_shared_feed_forward_length == 0)) {
         return error.InvalidConfig;
     }
 
     var attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
     if (arch == .gemma3 and n_layers == 62) {
+        if (dim < n_heads) return error.InvalidConfig;
         // gemma_pytorch: the 27B scales queries by 1 / sqrt(dim / n_heads).
         attn_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dim / n_heads)));
     }
@@ -160,46 +173,68 @@ pub fn parse(file: *const gguf.File) !ParsedConfig {
         if (kv == 0 and conv_kernel < 2) return error.InvalidConfig;
         if (kv != 0 and n_heads % kv != 0) return error.InvalidConfig;
     }
-    if (n_rot > head_dim or n_rot % 2 != 0 or n_rot_swa > key_length_swa or n_rot_swa % 2 != 0) return error.InvalidConfig;
+    if (n_rot == 0 or n_rot > head_dim or n_rot % 2 != 0 or n_rot_swa == 0 or n_rot_swa > key_length_swa or n_rot_swa % 2 != 0) return error.InvalidConfig;
 
+    const eps: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "attention.layer_norm_rms_epsilon")) orelse 1e-5);
     const rope_base: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "rope.freq_base")) orelse 10000);
+    const rope_base_swa: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "rope.freq_base_swa")) orelse if (arch == .gemma3 or arch == .gemma4) 10000 else rope_base);
+    if (!(eps >= 0) or !std.math.isFinite(eps)) return error.InvalidConfig;
+    if (!(rope_base > 0) or !std.math.isFinite(rope_base)) return error.InvalidConfig;
+    if (!(rope_base_swa > 0) or !std.math.isFinite(rope_base_swa)) return error.InvalidConfig;
+
+    const final_logit_softcapping: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "final_logit_softcapping")) orelse 0);
+    const expert_weights_scale: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "expert_weights_scale")) orelse 1.0);
+    if (!(final_logit_softcapping >= 0) or !std.math.isFinite(final_logit_softcapping)) return error.InvalidConfig;
+    if (!std.math.isFinite(expert_weights_scale)) return error.InvalidConfig;
+
+    const norm_topk_prob = if (file.getBool(key(arch_s, &kb, "expert_weights_norm"))) |b|
+        b
+    else
+        (arch != .qwen2moe and arch != .deepseek2);
+
+    const cfg: Config = .{
+        .arch = arch,
+        .dim = dim,
+        .n_layers = n_layers,
+        .n_heads = n_heads,
+        .n_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+        .q_dim = q_dim,
+        .kv_dim = kv_dim,
+        .ffn_dim = ffn_dim,
+        .vocab = 0, // Populated during tensor binding from token_embd.weight
+        .eps = eps,
+        .rope_base = rope_base,
+        .rope_scale = rope_scale,
+        .n_rot = n_rot,
+        .rope_neox = arch != .llama,
+        .ctx_train = try castUint(file.getUint(key(arch_s, &kb, "context_length")) orelse 4096),
+        .swa_window = try castUint(file.getUint(key(arch_s, &kb, "attention.sliding_window")) orelse 0),
+        .rope_base_swa = rope_base_swa,
+        .rope_scale_swa = if (arch == .lfm2) rope_scale else 1,
+        .key_length_swa = key_length_swa,
+        .n_rot_swa = n_rot_swa,
+        .final_logit_softcapping = final_logit_softcapping,
+        .n_embd_per_layer = try castUint(file.getUint(key(arch_s, &kb, "embedding_length_per_layer_input")) orelse 0),
+        .shared_kv_layers = shared_kv_layers,
+        .conv_kernel = conv_kernel,
+        .embd_scale = if (arch == .gemma3 or arch == .gemma4) @sqrt(@as(f32, @floatFromInt(dim))) else 1,
+        .attn_scale = attn_scale,
+        .gelu = (arch == .gemma3 or arch == .gemma4),
+        .n_experts = n_experts,
+        .n_experts_used = n_experts_used,
+        .n_shared_experts = n_shared_experts,
+        .expert_feed_forward_length = expert_feed_forward_length,
+        .expert_shared_feed_forward_length = expert_shared_feed_forward_length,
+        .expert_weights_scale = expert_weights_scale,
+        .norm_topk_prob = norm_topk_prob,
+    };
+    for (0..n_layers) |i| {
+        if (layerFfnDim(file, arch_s, &cfg, i) == 0) return error.InvalidConfig;
+    }
     return .{
         .arch_prefix = arch_s,
-        .cfg = .{
-            .arch = arch,
-            .dim = dim,
-            .n_layers = n_layers,
-            .n_heads = n_heads,
-            .n_kv_heads = n_kv_heads,
-            .head_dim = head_dim,
-            .q_dim = n_heads * head_dim,
-            .kv_dim = n_kv_heads * head_dim,
-            .ffn_dim = ffn_dim,
-            .vocab = 0, // Populated during tensor binding from token_embd.weight
-            .eps = @floatCast(file.getFloat(key(arch_s, &kb, "attention.layer_norm_rms_epsilon")) orelse 1e-5),
-            .rope_base = rope_base,
-            .rope_scale = rope_scale,
-            .n_rot = n_rot,
-            .rope_neox = arch != .llama,
-            .ctx_train = @intCast(file.getUint(key(arch_s, &kb, "context_length")) orelse 4096),
-            .swa_window = @intCast(file.getUint(key(arch_s, &kb, "attention.sliding_window")) orelse 0),
-            .rope_base_swa = @floatCast(file.getFloat(key(arch_s, &kb, "rope.freq_base_swa")) orelse if (arch == .gemma3 or arch == .gemma4) 10000 else rope_base),
-            .rope_scale_swa = if (arch == .lfm2) rope_scale else 1,
-            .key_length_swa = key_length_swa,
-            .n_rot_swa = n_rot_swa,
-            .final_logit_softcapping = @floatCast(file.getFloat(key(arch_s, &kb, "final_logit_softcapping")) orelse 0),
-            .n_embd_per_layer = @intCast(file.getUint(key(arch_s, &kb, "embedding_length_per_layer_input")) orelse 0),
-            .shared_kv_layers = shared_kv_layers,
-            .conv_kernel = conv_kernel,
-            .embd_scale = if (arch == .gemma3 or arch == .gemma4) @sqrt(@as(f32, @floatFromInt(dim))) else 1,
-            .attn_scale = attn_scale,
-            .gelu = (arch == .gemma3 or arch == .gemma4),
-            .n_experts = n_experts,
-            .n_experts_used = n_experts_used,
-            .n_shared_experts = n_shared_experts,
-            .expert_feed_forward_length = expert_feed_forward_length,
-            .expert_weights_scale = @floatCast(file.getFloat(key(arch_s, &kb, "expert_weights_scale")) orelse 1.0),
-        },
+        .cfg = cfg,
     };
 }
 
@@ -212,7 +247,8 @@ pub fn layerKvHeads(file: *const gguf.File, arch_prefix: []const u8, i: usize) u
         if (i >= a.len) return 0;
         return arrayUint(a, i) orelse 0;
     }
-    return @intCast(file.getUint(k) orelse (file.getUint(key(arch_prefix, &kb, "attention.head_count")) orelse 0));
+    const v = file.getUint(k) orelse (file.getUint(key(arch_prefix, &kb, "attention.head_count")) orelse 0);
+    return std.math.cast(usize, v) orelse 0;
 }
 
 pub fn layerIsSwa(file: *const gguf.File, arch_prefix: []const u8, cfg: *const Config, i: usize) bool {
@@ -277,4 +313,54 @@ test "Config defaults, LoadOptions, and key formatting" {
     const opts: LoadOptions = .{};
     try std.testing.expect(opts.repack);
     try std.testing.expect(opts.prune_vocab);
+}
+
+test "Config.parse rejects invalid rope_base, eps, and n_experts_used" {
+    const gpa = std.testing.allocator;
+    const writeKvStr = struct {
+        fn f(w: *std.Io.Writer, k: []const u8, v: []const u8) !void {
+            try w.writeInt(u64, k.len, .little);
+            try w.writeAll(k);
+            try w.writeInt(u32, @backingInt(gguf.ValueType.string), .little);
+            try w.writeInt(u64, v.len, .little);
+            try w.writeAll(v);
+        }
+    }.f;
+    const writeKvU32 = struct {
+        fn f(w: *std.Io.Writer, k: []const u8, v: u32) !void {
+            try w.writeInt(u64, k.len, .little);
+            try w.writeAll(k);
+            try w.writeInt(u32, @backingInt(gguf.ValueType.u32), .little);
+            try w.writeInt(u32, v, .little);
+        }
+    }.f;
+
+    var buf: [512]u8 align(std.heap.page_size_min) = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.writeAll("GGUF");
+    try w.writeInt(u32, 3, .little);
+    try w.writeInt(u64, 0, .little); // n_tensors
+    try w.writeInt(u64, 9, .little); // n_kv
+    try writeKvStr(&w, "general.architecture", "llama");
+    try writeKvU32(&w, "llama.embedding_length", 64);
+    try writeKvU32(&w, "llama.block_count", 1);
+    try writeKvU32(&w, "llama.attention.head_count", 4);
+    try writeKvU32(&w, "llama.attention.head_count_kv", 2);
+    try writeKvU32(&w, "llama.feed_forward_length", 128);
+    // invalid rope.freq_base = 0.0
+    try w.writeInt(u64, "llama.rope.freq_base".len, .little);
+    try w.writeAll("llama.rope.freq_base");
+    try w.writeInt(u32, @backingInt(gguf.ValueType.f32), .little);
+    try w.writeInt(u32, @bitCast(@as(f32, 0.0)), .little);
+    // expert_used_count > expert_count
+    try writeKvU32(&w, "llama.expert_count", 4);
+    try writeKvU32(&w, "llama.expert_used_count", 8);
+    const pad = std.mem.alignForward(usize, w.end, 32) - w.end;
+    try w.splatByteAll(0, pad);
+
+    const bytes: []align(std.heap.page_size_min) const u8 = buf[0..w.end];
+    var f: gguf.File = .{ .map = bytes };
+    defer f.deinitTables(gpa);
+    try f.parse(gpa);
+    try std.testing.expectError(error.InvalidConfig, parse(&f));
 }

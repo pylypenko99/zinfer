@@ -38,7 +38,7 @@ inline fn loadVec(comptime V: type, p: [*]const u8) V {
 
 pub fn supported(t: GgmlType) bool {
     return switch (t) {
-        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q4_k, .q5_k, .q6_k => true,
+        .q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k => true,
         else => false,
     };
 }
@@ -51,6 +51,8 @@ pub fn blockBytes(t: GgmlType) usize {
         .q5_0 => 176, // d[8] | qh[4 k][8 r] | qs[4 k][8 r][4]
         .q5_1 => 192, // d[8] | m[8] | qh[4 k][8 r] | qs[4 k][8 r][4]
         .q8_0 => 272, // d[8]f16 | qs[8 k][8 r][4]
+        .q2_k => 800, // d[8] | dmin[8] | sc[16 s][8 r] | mn[16 s][8 r] | qs[2 c][8 k][8 r][4]
+        .q3_k => 912, // d[8] | sc[16 s][8 r]i8 | hmask[8 k][8 r][4] | qs[2 c][8 k][8 r][4]
         .q4_k => 1184, // d[8] | dmin[8] | sc[8 j][8 r] | mn[8 j][8 r] | qs[4 c][8 k][8 r][4]
         .q5_k => 1440, // q4_k layout with qh[8 k][8 r][4] inserted before qs
         .q6_k => 1696, // d[8] | pad 16 | sc[16 s][8 r] | {ql_a, ql_b, qh}[2 n][8 k][8 r][4]
@@ -390,9 +392,129 @@ fn repackGroup_legacy(t: GgmlType, rows: [8][*]const u8, nb: usize, dst: [*]u8) 
     }
 }
 
+fn repackGroup_q2_k(rows: [8][*]const u8, nb: usize, dst: [*]u8) void {
+    const sb = 84;
+    const bb = 800;
+    for (0..nb) |b| {
+        const o = dst + b * bb;
+        const d_vec = @Vector(8, u16){
+            @as(*align(1) const u16, @ptrCast(rows[0] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[1] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[2] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[3] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[4] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[5] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[6] + b * sb + 80)).*,
+            @as(*align(1) const u16, @ptrCast(rows[7] + b * sb + 80)).*,
+        };
+        const dmin_vec = @Vector(8, u16){
+            @as(*align(1) const u16, @ptrCast(rows[0] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[1] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[2] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[3] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[4] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[5] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[6] + b * sb + 82)).*,
+            @as(*align(1) const u16, @ptrCast(rows[7] + b * sb + 82)).*,
+        };
+        @as(*align(1) @Vector(8, u16), @ptrCast(o[0..16])).* = d_vec;
+        @as(*align(1) @Vector(8, u16), @ptrCast(o[16..32])).* = dmin_vec;
+
+        inline for (0..16) |s| {
+            var sc_col: [8]u8 = undefined;
+            var mn_col: [8]u8 = undefined;
+            inline for (0..8) |r| {
+                const raw = (rows[r] + b * sb)[s];
+                sc_col[r] = raw & 0x0f;
+                mn_col[r] = raw >> 4;
+            }
+            @as(*align(1) [8]u8, @ptrCast(o + 32 + s * 8)).* = sc_col;
+            @as(*align(1) [8]u8, @ptrCast(o + 160 + s * 8)).* = mn_col;
+        }
+
+        inline for (0..2) |c| {
+            const row_c = [8]V8u32{
+                loadVec(V8u32, rows[0] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[1] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[2] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[3] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[4] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[5] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[6] + b * sb + 16 + c * 32),
+                loadVec(V8u32, rows[7] + b * sb + 16 + c * 32),
+            };
+            const cols = transpose8x8(row_c);
+            inline for (0..8) |k| {
+                @as(*align(1) V8u32, @ptrCast(o + 288 + (c * 8 + k) * 32)).* = cols[k];
+            }
+        }
+    }
+}
+
+fn repackGroup_q3_k(rows: [8][*]const u8, nb: usize, dst: [*]u8) void {
+    const sb = 110;
+    const bb = 912;
+    for (0..nb) |b| {
+        const o = dst + b * bb;
+        const d_vec = @Vector(8, u16){
+            @as(*align(1) const u16, @ptrCast(rows[0] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[1] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[2] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[3] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[4] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[5] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[6] + b * sb + 108)).*,
+            @as(*align(1) const u16, @ptrCast(rows[7] + b * sb + 108)).*,
+        };
+        @as(*align(1) @Vector(8, u16), @ptrCast(o[0..16])).* = d_vec;
+
+        var sc_u: [8][16]u8 = undefined;
+        inline for (0..8) |r| sc_u[r] = quant.scalesQ3K(@ptrCast(rows[r] + b * sb + 96));
+        inline for (0..16) |s| {
+            var sc_col: [8]i8 = undefined;
+            inline for (0..8) |r| sc_col[r] = @intCast(@as(i16, sc_u[r][s]) - 32);
+            @as(*align(1) [8]i8, @ptrCast(o + 16 + s * 8)).* = sc_col;
+        }
+
+        const row_h = [8]V8u32{
+            loadVec(V8u32, rows[0] + b * sb),
+            loadVec(V8u32, rows[1] + b * sb),
+            loadVec(V8u32, rows[2] + b * sb),
+            loadVec(V8u32, rows[3] + b * sb),
+            loadVec(V8u32, rows[4] + b * sb),
+            loadVec(V8u32, rows[5] + b * sb),
+            loadVec(V8u32, rows[6] + b * sb),
+            loadVec(V8u32, rows[7] + b * sb),
+        };
+        const cols_h = transpose8x8(row_h);
+        inline for (0..8) |k| {
+            @as(*align(1) V8u32, @ptrCast(o + 144 + k * 32)).* = cols_h[k];
+        }
+
+        inline for (0..2) |c| {
+            const row_c = [8]V8u32{
+                loadVec(V8u32, rows[0] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[1] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[2] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[3] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[4] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[5] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[6] + b * sb + 32 + c * 32),
+                loadVec(V8u32, rows[7] + b * sb + 32 + c * 32),
+            };
+            const cols = transpose8x8(row_c);
+            inline for (0..8) |k| {
+                @as(*align(1) V8u32, @ptrCast(o + 400 + (c * 8 + k) * 32)).* = cols[k];
+            }
+        }
+    }
+}
+
 /// Interleave 8 source rows (each `nb` blocks of type `t`) into `dst`.
 pub fn repackGroup(t: GgmlType, rows: [8][*]const u8, nb: usize, dst: [*]u8) void {
     switch (t) {
+        .q2_k => repackGroup_q2_k(rows, nb, dst),
+        .q3_k => repackGroup_q3_k(rows, nb, dst),
         .q4_k => repackGroup_q4_k(rows, nb, dst),
         .q5_k => repackGroup_q5_k(rows, nb, dst),
         .q6_k => repackGroup_q6_k(rows, nb, dst),
@@ -447,8 +569,25 @@ inline fn pairI8(p: [*]const u8) V16i16 {
     return @intCast(@shuffle(i8, v, undefined, pair_mask));
 }
 
+inline fn dupU32(p: [*]const u8) V8i32 {
+    const v: @Vector(8, u8) = p[0..8].*;
+    return @intCast(v);
+}
+
+inline fn dupI32(p: [*]const u8) V8i32 {
+    const v = loadVec(@Vector(8, i8), p);
+    return @intCast(v);
+}
+
 /// a * sign(s): negate where s < 0 (vpsignb; zero lanes are irrelevant here).
 inline fn applySign(a: V32i8, s: V32i8) V32i8 {
+    if (quant.has_avx2_llvm) {
+        const intr_cc: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .{ .x86_64_vectorcall = .{} } else .c;
+        const intr = struct {
+            extern fn @"llvm.x86.avx2.psign.b"(V32i8, V32i8) callconv(intr_cc) V32i8;
+        };
+        return intr.@"llvm.x86.avx2.psign.b"(a, s);
+    }
     return @select(i8, s < @as(V32i8, @splat(0)), @as(V32i8, @splat(0)) -% a, a);
 }
 
@@ -480,9 +619,18 @@ inline fn hidden(n: usize) usize {
 /// generation needs a few KiB of explicit lookahead per thread.
 const prefetch_distance = 4096;
 
-/// Prefetch the cache lines `prefetch_distance` ahead of one block.
-inline fn prefetchAhead(blk: [*]const u8, comptime block_bytes: usize) void {
-    inline for (0..(block_bytes + 63) / 64) |l| @prefetch(blk + prefetch_distance + l * 64, .{});
+/// Prefetch at most 8 cache lines `prefetch_distance` ahead of one block when
+/// decoding (`NT == 1`), guarded so we never prefetch past `nb`.
+inline fn prefetchBlockAhead(b: usize, nb: usize, blk: [*]const u8, comptime block_bytes: usize) void {
+    const dist = comptime @max(1, prefetch_distance / block_bytes);
+    if (b + dist >= nb) return;
+    const target = blk + dist * block_bytes;
+    const total_lines = (block_bytes + 63) / 64;
+    const step = comptime @max(1, (total_lines + 7) / 8);
+    comptime var l: usize = 0;
+    inline while (l < total_lines) : (l += step) {
+        @prefetch(target + l * 64, .{});
+    }
 }
 // ---------------------------------------------------------------------------
 // Kernels: one 8-row group (nb x8 blocks) against NT activation rows.
@@ -496,49 +644,69 @@ fn gemvK45(comptime is5: bool, w: [*]const u8, act: [*]const Q8K, nb: usize) V8f
     var out: V8f = @splat(0);
     for (0..nb) |b| {
         const blk = w + b * BS;
-        prefetchAhead(blk, BS);
+        prefetchBlockAhead(b, nb, blk, BS);
         const y = &act[b];
         var acc: V8i32 = @splat(0);
         inline for (0..4) |c| {
-            const scl = dupU8(blk + 32 + (2 * c) * 8);
-            const sch = dupU8(blk + 32 + (2 * c + 1) * 8);
             const mlo: V32u8 = @splat(@as(u8, 1) << @intCast(2 * c));
             const mhi: V32u8 = @splat(@as(u8, 2) << @intCast(2 * c));
-            inline for (0..8 / flush_every) |f| {
-                var slo0: V16i16 = @splat(0);
-                var slo1: V16i16 = @splat(0);
-                var shi0: V16i16 = @splat(0);
-                var shi1: V16i16 = @splat(0);
-                inline for (0..flush_every / 2) |pair| {
-                    const k0 = f * flush_every + pair * 2;
-                    const k1 = k0 + 1;
-
-                    const wv0 = load32(blk + qs_off + (c * 8 + k0) * 32);
-                    const wv1 = load32(blk + qs_off + (c * 8 + k1) * 32);
-                    var lo0 = wv0 & m4;
-                    var hi0 = wv0 >> @splat(4);
-                    var lo1 = wv1 & m4;
-                    var hi1 = wv1 >> @splat(4);
-
+            if (quant.has_vnni) {
+                var slo: V8i32 = @splat(0);
+                var shi: V8i32 = @splat(0);
+                inline for (0..8) |k| {
+                    const wv = load32(blk + qs_off + (c * 8 + k) * 32);
+                    var lo = wv & m4;
+                    var hi = wv >> @splat(4);
                     if (is5) {
+                        const h = load32(blk + 160 + k * 32);
                         const sixteen: V32u8 = @splat(16);
                         const zero: V32u8 = @splat(0);
-                        const h0 = load32(blk + 160 + k0 * 32);
-                        const h1 = load32(blk + 160 + k1 * 32);
-                        lo0 |= @select(u8, (h0 & mlo) == mlo, sixteen, zero);
-                        hi0 |= @select(u8, (h0 & mhi) == mhi, sixteen, zero);
-                        lo1 |= @select(u8, (h1 & mlo) == mlo, sixteen, zero);
-                        hi1 |= @select(u8, (h1 & mhi) == mhi, sixteen, zero);
+                        lo |= @select(u8, (h & mlo) == mlo, sixteen, zero);
+                        hi |= @select(u8, (h & mhi) == mhi, sixteen, zero);
                     }
-
-                    slo0 +%= maddubs(lo0, bc4(y.qs[64 * c + 4 * k0 ..].ptr));
-                    shi0 +%= maddubs(hi0, bc4(y.qs[64 * c + 32 + 4 * k0 ..].ptr));
-                    slo1 +%= maddubs(lo1, bc4(y.qs[64 * c + 4 * k1 ..].ptr));
-                    shi1 +%= maddubs(hi1, bc4(y.qs[64 * c + 32 + 4 * k1 ..].ptr));
+                    slo = quant.dpbusd(slo, lo, bc4(y.qs[64 * c + 4 * k ..].ptr));
+                    shi = quant.dpbusd(shi, hi, bc4(y.qs[64 * c + 32 + 4 * k ..].ptr));
                 }
-                const slo = slo0 +% slo1;
-                const shi = shi0 +% shi1;
-                acc += maddwd(slo, scl) + maddwd(shi, sch);
+                acc += slo * dupU32(blk + 32 + (2 * c) * 8) + shi * dupU32(blk + 32 + (2 * c + 1) * 8);
+            } else {
+                const scl = dupU8(blk + 32 + (2 * c) * 8);
+                const sch = dupU8(blk + 32 + (2 * c + 1) * 8);
+                inline for (0..8 / flush_every) |f| {
+                    var slo0: V16i16 = @splat(0);
+                    var slo1: V16i16 = @splat(0);
+                    var shi0: V16i16 = @splat(0);
+                    var shi1: V16i16 = @splat(0);
+                    inline for (0..flush_every / 2) |pair| {
+                        const k0 = f * flush_every + pair * 2;
+                        const k1 = k0 + 1;
+
+                        const wv0 = load32(blk + qs_off + (c * 8 + k0) * 32);
+                        const wv1 = load32(blk + qs_off + (c * 8 + k1) * 32);
+                        var lo0 = wv0 & m4;
+                        var hi0 = wv0 >> @splat(4);
+                        var lo1 = wv1 & m4;
+                        var hi1 = wv1 >> @splat(4);
+
+                        if (is5) {
+                            const sixteen: V32u8 = @splat(16);
+                            const zero: V32u8 = @splat(0);
+                            const h0 = load32(blk + 160 + k0 * 32);
+                            const h1 = load32(blk + 160 + k1 * 32);
+                            lo0 |= @select(u8, (h0 & mlo) == mlo, sixteen, zero);
+                            hi0 |= @select(u8, (h0 & mhi) == mhi, sixteen, zero);
+                            lo1 |= @select(u8, (h1 & mlo) == mlo, sixteen, zero);
+                            hi1 |= @select(u8, (h1 & mhi) == mhi, sixteen, zero);
+                        }
+
+                        slo0 +%= maddubs(lo0, bc4(y.qs[64 * c + 4 * k0 ..].ptr));
+                        shi0 +%= maddubs(hi0, bc4(y.qs[64 * c + 32 + 4 * k0 ..].ptr));
+                        slo1 +%= maddubs(lo1, bc4(y.qs[64 * c + 4 * k1 ..].ptr));
+                        shi1 +%= maddubs(hi1, bc4(y.qs[64 * c + 32 + 4 * k1 ..].ptr));
+                    }
+                    const slo = slo0 +% slo1;
+                    const shi = shi0 +% shi1;
+                    acc += maddwd(slo, scl) + maddwd(shi, sch);
+                }
             }
         }
         var mm: V8i32 = @splat(0);
@@ -560,32 +728,30 @@ fn gemmK45(comptime is5: bool, comptime NT: usize, w: [*]const u8, acts: [NT][*]
     const BS = if (is5) 1440 else 1184;
     const qs_off = if (is5) 416 else 160;
     // Q4 values (<=15) allow 8 i16 accumulations per lane, Q5 (<=31) only 4.
-    const flush_every = if (is5) 4 else 8;
+    const flush_every = if (quant.has_vnni) 8 else if (is5) 4 else 8;
     var out: [NT]V8f = @splat(@splat(0));
     const n_chunks = hidden(4);
     const n_k = hidden(flush_every);
     for (0..nb) |b| {
         const blk = w + b * BS;
-        prefetchAhead(blk, BS);
         var acc: [NT]V8i32 = @splat(@splat(0));
         var c: usize = 0;
         while (c < n_chunks) : (c += 1) {
-            const scl = dupU8(blk + 32 + (2 * c) * 8);
-            const sch = dupU8(blk + 32 + (2 * c + 1) * 8);
             // Q5: bit 2c of qh is the 5th bit of the low nibbles, 2c+1 of the high.
             const mlo: V32u8 = @splat(@as(u8, 1) << @intCast(2 * c));
             const mhi: V32u8 = @splat(@as(u8, 2) << @intCast(2 * c));
-            inline for (0..8 / flush_every) |f| {
-                var slo: [NT]V16i16 = @splat(@splat(0));
-                var shi: [NT]V16i16 = @splat(@splat(0));
+            if (quant.has_vnni) {
+                const scl = dupU32(blk + 32 + (2 * c) * 8);
+                const sch = dupU32(blk + 32 + (2 * c + 1) * 8);
+                var slo: [NT]V8i32 = @splat(@splat(0));
+                var shi: [NT]V8i32 = @splat(@splat(0));
                 var kk: usize = 0;
                 while (kk < n_k) : (kk += 1) {
-                    const k = f * flush_every + kk;
-                    const wv = load32(blk + qs_off + (c * 8 + k) * 32);
+                    const wv = load32(blk + qs_off + (c * 8 + kk) * 32);
                     var lo = wv & m4;
                     var hi = wv >> @splat(4);
                     if (is5) {
-                        const h = load32(blk + 160 + k * 32);
+                        const h = load32(blk + 160 + kk * 32);
                         const sixteen: V32u8 = @splat(16);
                         const zero: V32u8 = @splat(0);
                         lo |= @select(u8, (h & mlo) == mlo, sixteen, zero);
@@ -593,11 +759,38 @@ fn gemmK45(comptime is5: bool, comptime NT: usize, w: [*]const u8, acts: [NT][*]
                     }
                     inline for (0..NT) |t| {
                         const y = &acts[t][b];
-                        slo[t] +%= maddubs(lo, bc4(y.qs[64 * c + 4 * k ..].ptr));
-                        shi[t] +%= maddubs(hi, bc4(y.qs[64 * c + 32 + 4 * k ..].ptr));
+                        slo[t] = quant.dpbusd(slo[t], lo, bc4(y.qs[64 * c + 4 * kk ..].ptr));
+                        shi[t] = quant.dpbusd(shi[t], hi, bc4(y.qs[64 * c + 32 + 4 * kk ..].ptr));
                     }
                 }
-                inline for (0..NT) |t| acc[t] += maddwd(slo[t], scl) + maddwd(shi[t], sch);
+                inline for (0..NT) |t| acc[t] += slo[t] * scl + shi[t] * sch;
+            } else {
+                const scl = dupU8(blk + 32 + (2 * c) * 8);
+                const sch = dupU8(blk + 32 + (2 * c + 1) * 8);
+                inline for (0..8 / flush_every) |f| {
+                    var slo: [NT]V16i16 = @splat(@splat(0));
+                    var shi: [NT]V16i16 = @splat(@splat(0));
+                    var kk: usize = 0;
+                    while (kk < n_k) : (kk += 1) {
+                        const k = f * flush_every + kk;
+                        const wv = load32(blk + qs_off + (c * 8 + k) * 32);
+                        var lo = wv & m4;
+                        var hi = wv >> @splat(4);
+                        if (is5) {
+                            const h = load32(blk + 160 + k * 32);
+                            const sixteen: V32u8 = @splat(16);
+                            const zero: V32u8 = @splat(0);
+                            lo |= @select(u8, (h & mlo) == mlo, sixteen, zero);
+                            hi |= @select(u8, (h & mhi) == mhi, sixteen, zero);
+                        }
+                        inline for (0..NT) |t| {
+                            const y = &acts[t][b];
+                            slo[t] +%= maddubs(lo, bc4(y.qs[64 * c + 4 * k ..].ptr));
+                            shi[t] +%= maddubs(hi, bc4(y.qs[64 * c + 32 + 4 * k ..].ptr));
+                        }
+                    }
+                    inline for (0..NT) |t| acc[t] += maddwd(slo[t], scl) + maddwd(shi[t], sch);
+                }
             }
         }
         // mins: sum_j mn[j][r] * bsums32[j], two sub-blocks per vpmaddwd
@@ -619,12 +812,12 @@ fn gemmK45(comptime is5: bool, comptime NT: usize, w: [*]const u8, acts: [NT][*]
 
 /// 6-bit value for output block m (0..3) of one 4-element group.
 inline fn q6(comptime m: usize, la: V32u8, lb: V32u8, h: V32u8) V32u8 {
-    const m3: V32u8 = @splat(3);
+    const m30: V32u8 = @splat(0x30);
     return switch (m) {
-        0 => (la & m4) | ((h & m3) << @splat(4)),
-        1 => (lb & m4) | (((h >> @splat(2)) & m3) << @splat(4)),
-        2 => (la >> @splat(4)) | (((h >> @splat(4)) & m3) << @splat(4)),
-        3 => (lb >> @splat(4)) | ((h >> @splat(6)) << @splat(4)),
+        0 => (la & m4) | ((h & @as(V32u8, @splat(3))) << @splat(4)),
+        1 => (lb & m4) | ((h << @splat(2)) & m30),
+        2 => (la >> @splat(4)) | (h & m30),
+        3 => (lb >> @splat(4)) | ((h >> @splat(2)) & m30),
         else => unreachable,
     };
 }
@@ -634,7 +827,7 @@ fn gemvQ6K(w: [*]const u8, act: [*]const Q8K, nb: usize) V8f {
     var out: V8f = @splat(0);
     for (0..nb) |b| {
         const blk = w + b * 1696;
-        prefetchAhead(blk, 1696);
+        prefetchBlockAhead(b, nb, blk, 1696);
         const y = &act[b];
         var acc: V8i32 = @splat(0);
         inline for (0..8) |p| {
@@ -643,22 +836,42 @@ fn gemvQ6K(w: [*]const u8, act: [*]const Q8K, nb: usize) V8f {
         }
         inline for (0..2) |n| {
             inline for (0..2) |kh| {
-                var sc: [4]V16i16 = undefined;
-                inline for (0..4) |m| sc[m] = dupI8(blk + 32 + (8 * n + 2 * m + kh) * 8);
-                inline for (0..2) |kp| {
-                    const k = kh * 4 + 2 * kp;
-                    const b0 = blk + 160 + (n * 8 + k) * 96;
-                    const la0 = load32(b0);
-                    const lb0 = load32(b0 + 32);
-                    const h0 = load32(b0 + 64);
-                    const la1 = load32(b0 + 96);
-                    const lb1 = load32(b0 + 128);
-                    const h1 = load32(b0 + 160);
-                    inline for (0..4) |m| {
-                        const q0 = q6(m, la0, lb0, h0);
-                        const q1 = q6(m, la1, lb1, h1);
-                        const a = y.qs[128 * n + 32 * m + 4 * k ..];
-                        acc += maddwd(maddubs(q0, bc4(a.ptr)) +% maddubs(q1, bc4(a.ptr + 4)), sc[m]);
+                if (quant.has_vnni) {
+                    var p32: [4]V8i32 = @splat(@splat(0));
+                    inline for (0..2) |kp| {
+                        const k = kh * 4 + 2 * kp;
+                        const b0 = blk + 160 + (n * 8 + k) * 96;
+                        const la0 = load32(b0);
+                        const lb0 = load32(b0 + 32);
+                        const h0 = load32(b0 + 64);
+                        const la1 = load32(b0 + 96);
+                        const lb1 = load32(b0 + 128);
+                        const h1 = load32(b0 + 160);
+                        inline for (0..4) |m| {
+                            const a = y.qs[128 * n + 32 * m + 4 * k ..];
+                            p32[m] = quant.dpbusd(p32[m], q6(m, la0, lb0, h0), bc4(a.ptr));
+                            p32[m] = quant.dpbusd(p32[m], q6(m, la1, lb1, h1), bc4(a.ptr + 4));
+                        }
+                    }
+                    inline for (0..4) |m| acc += p32[m] * dupI32(blk + 32 + (8 * n + 2 * m + kh) * 8);
+                } else {
+                    var sc: [4]V16i16 = undefined;
+                    inline for (0..4) |m| sc[m] = dupI8(blk + 32 + (8 * n + 2 * m + kh) * 8);
+                    inline for (0..2) |kp| {
+                        const k = kh * 4 + 2 * kp;
+                        const b0 = blk + 160 + (n * 8 + k) * 96;
+                        const la0 = load32(b0);
+                        const lb0 = load32(b0 + 32);
+                        const h0 = load32(b0 + 64);
+                        const la1 = load32(b0 + 96);
+                        const lb1 = load32(b0 + 128);
+                        const h1 = load32(b0 + 160);
+                        inline for (0..4) |m| {
+                            const q0 = q6(m, la0, lb0, h0);
+                            const q1 = q6(m, la1, lb1, h1);
+                            const a = y.qs[128 * n + 32 * m + 4 * k ..];
+                            acc += maddwd(maddubs(q0, bc4(a.ptr)) +% maddubs(q1, bc4(a.ptr + 4)), sc[m]);
+                        }
                     }
                 }
             }
@@ -676,7 +889,6 @@ fn gemmQ6K(comptime NT: usize, w: [*]const u8, acts: [NT][*]const Q8K, nb: usize
     const n_pairs = hidden(2);
     for (0..nb) |b| {
         const blk = w + b * 1696;
-        prefetchAhead(blk, 1696);
         var acc: [NT]V8i32 = @splat(@splat(0));
         // Stored values are q+32: subtract 32 * sum_s sc[s][r] * bsums[s].
         inline for (0..8) |p| {
@@ -686,28 +898,320 @@ fn gemmQ6K(comptime NT: usize, w: [*]const u8, acts: [NT][*]const Q8K, nb: usize
         var n: usize = 0;
         while (n < n_half) : (n += 1) {
             inline for (0..2) |kh| {
-                // Scale index for element 128n + 32m + 4k is 8n + 2m + k/4.
-                var sc: [4]V16i16 = undefined;
-                inline for (0..4) |m| sc[m] = dupI8(blk + 32 + (8 * n + 2 * m + kh) * 8);
-                // Two groups share a scale; 2 x 16002 still fits i16, so sum
-                // their vpmaddubsw results before one vpmaddwd.
-                var kp: usize = 0;
-                while (kp < n_pairs) : (kp += 1) {
-                    const k = kh * 4 + 2 * kp;
-                    const b0 = blk + 160 + (n * 8 + k) * 96;
-                    const la0 = load32(b0);
-                    const lb0 = load32(b0 + 32);
-                    const h0 = load32(b0 + 64);
-                    const la1 = load32(b0 + 96);
-                    const lb1 = load32(b0 + 128);
-                    const h1 = load32(b0 + 160);
-                    inline for (0..4) |m| {
-                        const q0 = q6(m, la0, lb0, h0);
-                        const q1 = q6(m, la1, lb1, h1);
+                // Split m=(0,2) using la and m=(1,3) using lb so fewer weight
+                // and scale vectors stay live concurrently on 16-register AVX2.
+                if (quant.has_vnni) {
+                    var p0: [NT]V8i32 = @splat(@splat(0));
+                    var p2: [NT]V8i32 = @splat(@splat(0));
+                    var kp: usize = 0;
+                    while (kp < n_pairs) : (kp += 1) {
+                        const k = kh * 4 + 2 * kp;
+                        const b0 = blk + 160 + (n * 8 + k) * 96;
+                        const la0 = load32(b0);
+                        const h0 = load32(b0 + 64);
+                        const la1 = load32(b0 + 96);
+                        const h1 = load32(b0 + 160);
+                        const q0_0 = q6(0, la0, la0, h0);
+                        const q0_1 = q6(0, la1, la1, h1);
+                        const q2_0 = q6(2, la0, la0, h0);
+                        const q2_1 = q6(2, la1, la1, h1);
                         inline for (0..NT) |t| {
-                            const a = acts[t][b].qs[128 * n + 32 * m + 4 * k ..];
-                            acc[t] += maddwd(maddubs(q0, bc4(a.ptr)) +% maddubs(q1, bc4(a.ptr + 4)), sc[m]);
+                            const a0 = acts[t][b].qs[128 * n + 4 * k ..];
+                            const a2 = acts[t][b].qs[128 * n + 64 + 4 * k ..];
+                            p0[t] = quant.dpbusd(p0[t], q0_0, bc4(a0.ptr));
+                            p0[t] = quant.dpbusd(p0[t], q0_1, bc4(a0.ptr + 4));
+                            p2[t] = quant.dpbusd(p2[t], q2_0, bc4(a2.ptr));
+                            p2[t] = quant.dpbusd(p2[t], q2_1, bc4(a2.ptr + 4));
                         }
+                    }
+                    const sc0 = dupI32(blk + 32 + (8 * n + 0 + kh) * 8);
+                    const sc2 = dupI32(blk + 32 + (8 * n + 4 + kh) * 8);
+                    inline for (0..NT) |t| acc[t] += p0[t] * sc0 + p2[t] * sc2;
+
+                    var p1: [NT]V8i32 = @splat(@splat(0));
+                    var p3: [NT]V8i32 = @splat(@splat(0));
+                    kp = 0;
+                    while (kp < n_pairs) : (kp += 1) {
+                        const k = kh * 4 + 2 * kp;
+                        const b0 = blk + 160 + (n * 8 + k) * 96;
+                        const lb0 = load32(b0 + 32);
+                        const h0 = load32(b0 + 64);
+                        const lb1 = load32(b0 + 128);
+                        const h1 = load32(b0 + 160);
+                        const q1_0 = q6(1, lb0, lb0, h0);
+                        const q1_1 = q6(1, lb1, lb1, h1);
+                        const q3_0 = q6(3, lb0, lb0, h0);
+                        const q3_1 = q6(3, lb1, lb1, h1);
+                        inline for (0..NT) |t| {
+                            const a1 = acts[t][b].qs[128 * n + 32 + 4 * k ..];
+                            const a3 = acts[t][b].qs[128 * n + 96 + 4 * k ..];
+                            p1[t] = quant.dpbusd(p1[t], q1_0, bc4(a1.ptr));
+                            p1[t] = quant.dpbusd(p1[t], q1_1, bc4(a1.ptr + 4));
+                            p3[t] = quant.dpbusd(p3[t], q3_0, bc4(a3.ptr));
+                            p3[t] = quant.dpbusd(p3[t], q3_1, bc4(a3.ptr + 4));
+                        }
+                    }
+                    const sc1 = dupI32(blk + 32 + (8 * n + 2 + kh) * 8);
+                    const sc3 = dupI32(blk + 32 + (8 * n + 6 + kh) * 8);
+                    inline for (0..NT) |t| acc[t] += p1[t] * sc1 + p3[t] * sc3;
+                } else {
+                    var kp: usize = 0;
+                    while (kp < n_pairs) : (kp += 1) {
+                        const k = kh * 4 + 2 * kp;
+                        const b0 = blk + 160 + (n * 8 + k) * 96;
+                        const la0 = load32(b0);
+                        const h0 = load32(b0 + 64);
+                        const la1 = load32(b0 + 96);
+                        const h1 = load32(b0 + 160);
+                        const sc0 = dupI8(blk + 32 + (8 * n + 0 + kh) * 8);
+                        const sc2 = dupI8(blk + 32 + (8 * n + 4 + kh) * 8);
+                        const q0_0 = q6(0, la0, la0, h0);
+                        const q0_1 = q6(0, la1, la1, h1);
+                        const q2_0 = q6(2, la0, la0, h0);
+                        const q2_1 = q6(2, la1, la1, h1);
+                        inline for (0..NT) |t| {
+                            const a0 = acts[t][b].qs[128 * n + 4 * k ..];
+                            const a2 = acts[t][b].qs[128 * n + 64 + 4 * k ..];
+                            acc[t] += maddwd(maddubs(q0_0, bc4(a0.ptr)) +% maddubs(q0_1, bc4(a0.ptr + 4)), sc0);
+                            acc[t] += maddwd(maddubs(q2_0, bc4(a2.ptr)) +% maddubs(q2_1, bc4(a2.ptr + 4)), sc2);
+                        }
+                        const lb0 = load32(b0 + 32);
+                        const lb1 = load32(b0 + 128);
+                        const sc1 = dupI8(blk + 32 + (8 * n + 2 + kh) * 8);
+                        const sc3 = dupI8(blk + 32 + (8 * n + 6 + kh) * 8);
+                        const q1_0 = q6(1, lb0, lb0, h0);
+                        const q1_1 = q6(1, lb1, lb1, h1);
+                        const q3_0 = q6(3, lb0, lb0, h0);
+                        const q3_1 = q6(3, lb1, lb1, h1);
+                        inline for (0..NT) |t| {
+                            const a1 = acts[t][b].qs[128 * n + 32 + 4 * k ..];
+                            const a3 = acts[t][b].qs[128 * n + 96 + 4 * k ..];
+                            acc[t] += maddwd(maddubs(q1_0, bc4(a1.ptr)) +% maddubs(q1_1, bc4(a1.ptr + 4)), sc1);
+                            acc[t] += maddwd(maddubs(q3_0, bc4(a3.ptr)) +% maddubs(q3_1, bc4(a3.ptr + 4)), sc3);
+                        }
+                    }
+                }
+            }
+        }
+        const d8 = halfs(blk);
+        inline for (0..NT) |t| out[t] = @mulAdd(V8f, d8 * @as(V8f, @splat(acts[t][b].d)), toF(acc[t]), out[t]);
+    }
+    return out;
+}
+
+fn gemvQ2K(w: [*]const u8, act: [*]const Q8K, nb: usize) V8f {
+    @setEvalBranchQuota(100_000);
+    const m2: V32u8 = @splat(3);
+    var out: V8f = @splat(0);
+    for (0..nb) |b| {
+        const blk = w + b * 800;
+        prefetchBlockAhead(b, nb, blk, 800);
+        const y = &act[b];
+        var acc: V8i32 = @splat(0);
+        inline for (0..2) |c| {
+            inline for (0..2) |kh| {
+                if (quant.has_vnni) {
+                    var s32: [4]V8i32 = @splat(@splat(0));
+                    inline for (0..4) |kk| {
+                        const k = kh * 4 + kk;
+                        const wv = load32(blk + 288 + (c * 8 + k) * 32);
+                        inline for (0..4) |j| {
+                            const q = (wv >> @splat(@as(u3, @intCast(j * 2)))) & m2;
+                            const idx = c * 4 + j;
+                            s32[j] = quant.dpbusd(s32[j], q, bc4(y.qs[32 * idx + 4 * k ..].ptr));
+                        }
+                    }
+                    inline for (0..4) |j| {
+                        const idx = c * 4 + j;
+                        acc += s32[j] * dupU32(blk + 32 + (2 * idx + kh) * 8);
+                    }
+                } else {
+                    var s16: [4]V16i16 = @splat(@splat(0));
+                    inline for (0..4) |kk| {
+                        const k = kh * 4 + kk;
+                        const wv = load32(blk + 288 + (c * 8 + k) * 32);
+                        inline for (0..4) |j| {
+                            const q = (wv >> @splat(@as(u3, @intCast(j * 2)))) & m2;
+                            const idx = c * 4 + j;
+                            s16[j] +%= maddubs(q, bc4(y.qs[32 * idx + 4 * k ..].ptr));
+                        }
+                    }
+                    inline for (0..4) |j| {
+                        const idx = c * 4 + j;
+                        acc += maddwd(s16[j], dupU8(blk + 32 + (2 * idx + kh) * 8));
+                    }
+                }
+            }
+        }
+        var mm: V8i32 = @splat(0);
+        inline for (0..8) |p| {
+            const mp = pairU8(blk + 160 + 2 * p * 8);
+            mm += maddwd(mp, @bitCast(bc4(@ptrCast(&y.bsums[2 * p]))));
+        }
+        const d8 = halfs(blk);
+        const dmin8 = halfs(blk + 16);
+        const yd: V8f = @splat(y.d);
+        out = @mulAdd(V8f, d8 * yd, toF(acc), out);
+        out = @mulAdd(V8f, -dmin8 * yd, toF(mm), out);
+    }
+    return out;
+}
+
+fn gemmQ2K(comptime NT: usize, w: [*]const u8, acts: [NT][*]const Q8K, nb: usize) [NT]V8f {
+    @setEvalBranchQuota(100_000);
+    const m2: V32u8 = @splat(3);
+    var out: [NT]V8f = @splat(@splat(0));
+    const n_chunks = hidden(2);
+    for (0..nb) |b| {
+        const blk = w + b * 800;
+        var acc: [NT]V8i32 = @splat(@splat(0));
+        var c: usize = 0;
+        while (c < n_chunks) : (c += 1) {
+            inline for (0..2) |kh| {
+                inline for (0..4) |j| {
+                    const idx = c * 4 + j;
+                    if (quant.has_vnni) {
+                        var s32: [NT]V8i32 = @splat(@splat(0));
+                        inline for (0..4) |kk| {
+                            const k = kh * 4 + kk;
+                            const wv = load32(blk + 288 + (c * 8 + k) * 32);
+                            const q = (wv >> @splat(@as(u3, @intCast(j * 2)))) & m2;
+                            inline for (0..NT) |t| s32[t] = quant.dpbusd(s32[t], q, bc4(acts[t][b].qs[32 * idx + 4 * k ..].ptr));
+                        }
+                        const sc = dupU32(blk + 32 + (2 * idx + kh) * 8);
+                        inline for (0..NT) |t| acc[t] += s32[t] * sc;
+                    } else {
+                        var s16: [NT]V16i16 = @splat(@splat(0));
+                        inline for (0..4) |kk| {
+                            const k = kh * 4 + kk;
+                            const wv = load32(blk + 288 + (c * 8 + k) * 32);
+                            const q = (wv >> @splat(@as(u3, @intCast(j * 2)))) & m2;
+                            inline for (0..NT) |t| s16[t] +%= maddubs(q, bc4(acts[t][b].qs[32 * idx + 4 * k ..].ptr));
+                        }
+                        const sc = dupU8(blk + 32 + (2 * idx + kh) * 8);
+                        inline for (0..NT) |t| acc[t] += maddwd(s16[t], sc);
+                    }
+                }
+            }
+        }
+        var mm: [NT]V8i32 = @splat(@splat(0));
+        inline for (0..8) |p| {
+            const mp = pairU8(blk + 160 + 2 * p * 8);
+            inline for (0..NT) |t| mm[t] += maddwd(mp, @bitCast(bc4(@ptrCast(&acts[t][b].bsums[2 * p]))));
+        }
+        const d8 = halfs(blk);
+        const dmin8 = halfs(blk + 16);
+        inline for (0..NT) |t| {
+            const yd: V8f = @splat(acts[t][b].d);
+            out[t] = @mulAdd(V8f, d8 * yd, toF(acc[t]), out[t]);
+            out[t] = @mulAdd(V8f, -dmin8 * yd, toF(mm[t]), out[t]);
+        }
+    }
+    return out;
+}
+
+fn gemvQ3K(w: [*]const u8, act: [*]const Q8K, nb: usize) V8f {
+    @setEvalBranchQuota(100_000);
+    const m2: V32u8 = @splat(3);
+    const four: V32u8 = @splat(4);
+    const zero_v: V32u8 = @splat(0);
+    var out: V8f = @splat(0);
+    for (0..nb) |b| {
+        const blk = w + b * 912;
+        prefetchBlockAhead(b, nb, blk, 912);
+        const y = &act[b];
+        var acc: V8i32 = @splat(0);
+        inline for (0..8) |p| {
+            const sp = pairI8(blk + 16 + 2 * p * 8);
+            acc -%= maddwd(sp, @bitCast(bc4(@ptrCast(&y.bsums[2 * p])))) << @splat(2);
+        }
+        inline for (0..2) |c| {
+            inline for (0..2) |kh| {
+                if (quant.has_vnni) {
+                    var s32: [4]V8i32 = @splat(@splat(0));
+                    inline for (0..4) |kk| {
+                        const k = kh * 4 + kk;
+                        const hm = load32(blk + 144 + k * 32);
+                        const wv = load32(blk + 400 + (c * 8 + k) * 32);
+                        inline for (0..4) |j| {
+                            const idx = c * 4 + j;
+                            const m_bit: V32u8 = @splat(@as(u8, 1) << @intCast(idx));
+                            const q = ((wv >> @splat(@as(u3, @intCast(j * 2)))) & m2) | @select(u8, (hm & m_bit) != zero_v, four, zero_v);
+                            s32[j] = quant.dpbusd(s32[j], q, bc4(y.qs[32 * idx + 4 * k ..].ptr));
+                        }
+                    }
+                    inline for (0..4) |j| {
+                        const idx = c * 4 + j;
+                        acc += s32[j] * dupI32(blk + 16 + (2 * idx + kh) * 8);
+                    }
+                } else {
+                    var s16: [4]V16i16 = @splat(@splat(0));
+                    inline for (0..4) |kk| {
+                        const k = kh * 4 + kk;
+                        const hm = load32(blk + 144 + k * 32);
+                        const wv = load32(blk + 400 + (c * 8 + k) * 32);
+                        inline for (0..4) |j| {
+                            const idx = c * 4 + j;
+                            const m_bit: V32u8 = @splat(@as(u8, 1) << @intCast(idx));
+                            const q = ((wv >> @splat(@as(u3, @intCast(j * 2)))) & m2) | @select(u8, (hm & m_bit) != zero_v, four, zero_v);
+                            s16[j] +%= maddubs(q, bc4(y.qs[32 * idx + 4 * k ..].ptr));
+                        }
+                    }
+                    inline for (0..4) |j| {
+                        const idx = c * 4 + j;
+                        acc += maddwd(s16[j], dupI8(blk + 16 + (2 * idx + kh) * 8));
+                    }
+                }
+            }
+        }
+        const d8 = halfs(blk);
+        out = @mulAdd(V8f, d8 * @as(V8f, @splat(y.d)), toF(acc), out);
+    }
+    return out;
+}
+
+fn gemmQ3K(comptime NT: usize, w: [*]const u8, acts: [NT][*]const Q8K, nb: usize) [NT]V8f {
+    @setEvalBranchQuota(100_000);
+    const m2: V32u8 = @splat(3);
+    const four: V32u8 = @splat(4);
+    const zero_v: V32u8 = @splat(0);
+    var out: [NT]V8f = @splat(@splat(0));
+    const n_chunks = hidden(2);
+    for (0..nb) |b| {
+        const blk = w + b * 912;
+        var acc: [NT]V8i32 = @splat(@splat(0));
+        inline for (0..8) |p| {
+            const sp = pairI8(blk + 16 + 2 * p * 8);
+            inline for (0..NT) |t| acc[t] -%= maddwd(sp, @bitCast(bc4(@ptrCast(&acts[t][b].bsums[2 * p])))) << @splat(2);
+        }
+        var c: usize = 0;
+        while (c < n_chunks) : (c += 1) {
+            inline for (0..2) |kh| {
+                inline for (0..4) |j| {
+                    const idx = c * 4 + j;
+                    const m_bit: V32u8 = @splat(@as(u8, 1) << @intCast(idx));
+                    if (quant.has_vnni) {
+                        var s32: [NT]V8i32 = @splat(@splat(0));
+                        inline for (0..4) |kk| {
+                            const k = kh * 4 + kk;
+                            const hm = load32(blk + 144 + k * 32);
+                            const wv = load32(blk + 400 + (c * 8 + k) * 32);
+                            const q = ((wv >> @splat(@as(u3, @intCast(j * 2)))) & m2) | @select(u8, (hm & m_bit) != zero_v, four, zero_v);
+                            inline for (0..NT) |t| s32[t] = quant.dpbusd(s32[t], q, bc4(acts[t][b].qs[32 * idx + 4 * k ..].ptr));
+                        }
+                        const sc = dupI32(blk + 16 + (2 * idx + kh) * 8);
+                        inline for (0..NT) |t| acc[t] += s32[t] * sc;
+                    } else {
+                        var s16: [NT]V16i16 = @splat(@splat(0));
+                        inline for (0..4) |kk| {
+                            const k = kh * 4 + kk;
+                            const hm = load32(blk + 144 + k * 32);
+                            const wv = load32(blk + 400 + (c * 8 + k) * 32);
+                            const q = ((wv >> @splat(@as(u3, @intCast(j * 2)))) & m2) | @select(u8, (hm & m_bit) != zero_v, four, zero_v);
+                            inline for (0..NT) |t| s16[t] +%= maddubs(q, bc4(acts[t][b].qs[32 * idx + 4 * k ..].ptr));
+                        }
+                        const sc = dupI8(blk + 16 + (2 * idx + kh) * 8);
+                        inline for (0..NT) |t| acc[t] += maddwd(s16[t], sc);
                     }
                 }
             }
@@ -732,25 +1236,35 @@ fn gemvLegacy(comptime t: GgmlType, w: [*]const u8, act: [*]const Q8B, nb: usize
     var out: V8f = @splat(0);
     for (0..nb) |b| {
         const blk = w + b * BS;
-        prefetchAhead(blk, BS);
+        prefetchBlockAhead(b, nb, blk, BS);
         const y = &act[b];
         var s: V16i16 = @splat(0);
         var acc: V8i32 = @splat(0);
-        inline for (0..4) |k| {
-            const wv = load32(blk + qs_off + k * 32);
-            var lo = wv & m4;
-            var hi = wv >> @splat(4);
-            if (has_h) {
-                const hb = spreadRows(blk + qh_off + k * 8);
-                lo |= @select(u8, (hb & h_lo) == h_lo, sixteen, zero);
-                hi |= @select(u8, (hb & h_hi) == h_hi, sixteen, zero);
+        inline for (0..2) |pair| {
+            var sp: V16i16 = @splat(0);
+            inline for (0..2) |sub| {
+                const k = pair * 2 + sub;
+                const wv = load32(blk + qs_off + k * 32);
+                var lo = wv & m4;
+                var hi = wv >> @splat(4);
+                if (has_h) {
+                    const hb = spreadRows(blk + qh_off + k * 8);
+                    lo |= @select(u8, (hb & h_lo) == h_lo, sixteen, zero);
+                    hi |= @select(u8, (hb & h_hi) == h_hi, sixteen, zero);
+                }
+                if (quant.has_vnni) {
+                    acc = quant.dpbusd(acc, lo, bc4(y.qs[4 * k ..].ptr));
+                    acc = quant.dpbusd(acc, hi, bc4(y.qs[16 + 4 * k ..].ptr));
+                } else {
+                    const p = maddubs(lo, bc4(y.qs[4 * k ..].ptr)) +% maddubs(hi, bc4(y.qs[16 + 4 * k ..].ptr));
+                    if (has_h) sp +%= p else s +%= p;
+                }
             }
-            const p = maddubs(lo, bc4(y.qs[4 * k ..].ptr)) +% maddubs(hi, bc4(y.qs[16 + 4 * k ..].ptr));
-            if (has_h) acc += maddwd(p, ones16) else s +%= p;
+            if (!quant.has_vnni and has_h) acc += maddwd(sp, ones16);
         }
         const d8 = halfs(blk);
         const c8: V8f = if (has_m) halfs(blk + 16) else d8 * @as(V8f, @splat(if (has_h) -16 else -8));
-        const ints = if (has_h) acc else maddwd(s, ones16);
+        const ints = if (quant.has_vnni or has_h) acc else maddwd(s, ones16);
         out = @mulAdd(V8f, d8 * @as(V8f, @splat(y.d)), toF(ints), out);
         out = @mulAdd(V8f, c8, @splat(y.s), out);
     }
@@ -767,28 +1281,37 @@ fn gemmLegacy(comptime t: GgmlType, comptime NT: usize, w: [*]const u8, acts: [N
     const sixteen: V32u8 = @splat(0x10);
     const zero: V32u8 = @splat(0);
     var out: [NT]V8f = @splat(@splat(0));
-    const n_k = hidden(4);
+    const n_pairs = hidden(2);
     for (0..nb) |b| {
         const blk = w + b * BS;
-        prefetchAhead(blk, BS);
-        // 4-bit values: the block's eight vpmaddubsw pair sums stay below
-        // 8 * 3810 in i16. 5-bit ones reach 2 * 7874 per step: widen each step.
         var s: [NT]V16i16 = @splat(@splat(0));
         var acc: [NT]V8i32 = @splat(@splat(0));
-        var k: usize = 0;
-        while (k < n_k) : (k += 1) {
-            const wv = load32(blk + qs_off + k * 32);
-            var lo = wv & m4;
-            var hi = wv >> @splat(4);
-            if (has_h) {
-                const hb = spreadRows(blk + qh_off + k * 8);
-                lo |= @select(u8, (hb & h_lo) == h_lo, sixteen, zero);
-                hi |= @select(u8, (hb & h_hi) == h_hi, sixteen, zero);
+        var pair: usize = 0;
+        while (pair < n_pairs) : (pair += 1) {
+            var sp: [NT]V16i16 = @splat(@splat(0));
+            inline for (0..2) |sub| {
+                const k = pair * 2 + sub;
+                const wv = load32(blk + qs_off + k * 32);
+                var lo = wv & m4;
+                var hi = wv >> @splat(4);
+                if (has_h) {
+                    const hb = spreadRows(blk + qh_off + k * 8);
+                    lo |= @select(u8, (hb & h_lo) == h_lo, sixteen, zero);
+                    hi |= @select(u8, (hb & h_hi) == h_hi, sixteen, zero);
+                }
+                inline for (0..NT) |tk| {
+                    const y = &acts[tk][b];
+                    if (quant.has_vnni) {
+                        acc[tk] = quant.dpbusd(acc[tk], lo, bc4(y.qs[4 * k ..].ptr));
+                        acc[tk] = quant.dpbusd(acc[tk], hi, bc4(y.qs[16 + 4 * k ..].ptr));
+                    } else {
+                        const p = maddubs(lo, bc4(y.qs[4 * k ..].ptr)) +% maddubs(hi, bc4(y.qs[16 + 4 * k ..].ptr));
+                        if (has_h) sp[tk] +%= p else s[tk] +%= p;
+                    }
+                }
             }
-            inline for (0..NT) |tk| {
-                const y = &acts[tk][b];
-                const p = maddubs(lo, bc4(y.qs[4 * k ..].ptr)) +% maddubs(hi, bc4(y.qs[16 + 4 * k ..].ptr));
-                if (has_h) acc[tk] += maddwd(p, ones16) else s[tk] +%= p;
+            if (!quant.has_vnni and has_h) {
+                inline for (0..NT) |tk| acc[tk] += maddwd(sp[tk], ones16);
             }
         }
         const d8 = halfs(blk);
@@ -796,7 +1319,7 @@ fn gemmLegacy(comptime t: GgmlType, comptime NT: usize, w: [*]const u8, acts: [N
         const c8: V8f = if (has_m) halfs(blk + 16) else d8 * @as(V8f, @splat(if (has_h) -16 else -8));
         inline for (0..NT) |tk| {
             const y = &acts[tk][b];
-            const ints = if (has_h) acc[tk] else maddwd(s[tk], ones16);
+            const ints = if (quant.has_vnni or has_h) acc[tk] else maddwd(s[tk], ones16);
             out[tk] = @mulAdd(V8f, d8 * @as(V8f, @splat(y.d)), toF(ints), out[tk]);
             out[tk] = @mulAdd(V8f, c8, @splat(y.s), out[tk]);
         }
@@ -809,14 +1332,14 @@ fn gemvQ8_0(w: [*]const u8, act: [*]const Q8B, nb: usize) V8f {
     var out: V8f = @splat(0);
     for (0..nb) |b| {
         const blk = w + b * 272;
-        prefetchAhead(blk, 272);
+        prefetchBlockAhead(b, nb, blk, 272);
         const y = &act[b];
         var acc: V8i32 = @splat(0);
         inline for (0..8) |k| {
             const wv: V32i8 = @bitCast(load32(blk + 16 + k * 32));
             const aw: V32u8 = @abs(wv);
             const sa = applySign(bc4(y.qs[4 * k ..].ptr), wv);
-            acc += maddwd(maddubs(aw, sa), ones16);
+            acc = if (quant.has_vnni) quant.dpbusd(acc, aw, sa) else acc + maddwd(maddubs(aw, sa), ones16);
         }
         const d8 = halfs(blk);
         out = @mulAdd(V8f, d8 * @as(V8f, @splat(y.d)), toF(acc), out);
@@ -830,7 +1353,6 @@ fn gemmQ8_0(comptime NT: usize, w: [*]const u8, acts: [NT][*]const Q8B, nb: usiz
     const n_k = hidden(8);
     for (0..nb) |b| {
         const blk = w + b * 272;
-        prefetchAhead(blk, 272);
         var acc: [NT]V8i32 = @splat(@splat(0));
         var k: usize = 0;
         while (k < n_k) : (k += 1) {
@@ -838,7 +1360,7 @@ fn gemmQ8_0(comptime NT: usize, w: [*]const u8, acts: [NT][*]const Q8B, nb: usiz
             const aw: V32u8 = @abs(wv);
             inline for (0..NT) |t| {
                 const sa = applySign(bc4(acts[t][b].qs[4 * k ..].ptr), wv);
-                acc[t] += maddwd(maddubs(aw, sa), ones16);
+                acc[t] = if (quant.has_vnni) quant.dpbusd(acc[t], aw, sa) else acc[t] + maddwd(maddubs(aw, sa), ones16);
             }
         }
         const d8 = halfs(blk);
@@ -857,6 +1379,8 @@ inline fn castActs(comptime T: type, comptime NT: usize, acts: [NT][*]const u8) 
 pub inline fn gemm(comptime t: GgmlType, comptime NT: usize, group: [*]const u8, acts: [NT][*]const u8, cols: usize) [NT]V8f {
     if (NT == 1) {
         const v = switch (t) {
+            .q2_k => gemvQ2K(group, @ptrCast(@alignCast(acts[0])), cols / 256),
+            .q3_k => gemvQ3K(group, @ptrCast(@alignCast(acts[0])), cols / 256),
             .q4_k => gemvK45(false, group, @ptrCast(@alignCast(acts[0])), cols / 256),
             .q5_k => gemvK45(true, group, @ptrCast(@alignCast(acts[0])), cols / 256),
             .q6_k => gemvQ6K(group, @ptrCast(@alignCast(acts[0])), cols / 256),
@@ -867,6 +1391,8 @@ pub inline fn gemm(comptime t: GgmlType, comptime NT: usize, group: [*]const u8,
         return .{v};
     }
     return switch (t) {
+        .q2_k => gemmQ2K(NT, group, castActs(Q8K, NT, acts), cols / 256),
+        .q3_k => gemmQ3K(NT, group, castActs(Q8K, NT, acts), cols / 256),
         .q4_k => gemmK45(false, NT, group, castActs(Q8K, NT, acts), cols / 256),
         .q5_k => gemmK45(true, NT, group, castActs(Q8K, NT, acts), cols / 256),
         .q6_k => gemmQ6K(NT, group, castActs(Q8K, NT, acts), cols / 256),
@@ -932,18 +1458,30 @@ pub fn coarseScores(w: [*]const u8, act: [*]const Q8B, nb: usize, sum_s: f32) V8
     var acc: V8f = @splat(0);
     for (0..nb) |b| {
         const blk = w + b * 64;
-        prefetchAhead(blk, 64);
+        prefetchBlockAhead(b, nb, blk, 64);
         const y = &act[b];
-        // u <= 3: eight vpmaddubsw pair sums stay below 8 * 762 in i16.
-        var s: V16i16 = @splat(0);
-        inline for (0..2) |h| {
-            const v = load32(blk + h * 32);
-            inline for (0..4) |k| {
-                const u = (v >> @splat(2 * k)) & m2;
-                s +%= maddubs(u, bc4(y.qs[16 * h + 4 * k ..].ptr));
+        if (quant.has_vnni) {
+            var s32: V8i32 = @splat(0);
+            inline for (0..2) |h| {
+                const v = load32(blk + h * 32);
+                inline for (0..4) |k| {
+                    const u = (v >> @splat(2 * k)) & m2;
+                    s32 = quant.dpbusd(s32, u, bc4(y.qs[16 * h + 4 * k ..].ptr));
+                }
             }
+            acc = @mulAdd(V8f, @splat(y.d), toF(s32), acc);
+        } else {
+            // u <= 3: eight vpmaddubsw pair sums stay below 8 * 762 in i16.
+            var s: V16i16 = @splat(0);
+            inline for (0..2) |h| {
+                const v = load32(blk + h * 32);
+                inline for (0..4) |k| {
+                    const u = (v >> @splat(2 * k)) & m2;
+                    s +%= maddubs(u, bc4(y.qs[16 * h + 4 * k ..].ptr));
+                }
+            }
+            acc = @mulAdd(V8f, @splat(y.d), toF(maddwd(s, ones16)), acc);
         }
-        acc = @mulAdd(V8f, @splat(y.d), toF(maddwd(s, ones16)), acc);
     }
     // sum c*x = 2 * sum u*x - 3 * sum x.
     const beta = loadVec(V8f, w + nb * 64);
@@ -973,6 +1511,11 @@ fn checkType(comptime t: GgmlType) !void {
                 put(blk[0..2], 0.01 + r.float(f32) * 0.05);
                 put(blk[2..4], 0.01 + r.float(f32) * 0.05);
             },
+            .q2_k => {
+                put(blk[80..82], 0.01 + r.float(f32) * 0.05);
+                put(blk[82..84], 0.01 + r.float(f32) * 0.05);
+            },
+            .q3_k => put(blk[108..110], 0.01 + r.float(f32) * 0.05),
             .q4_k, .q5_k => {
                 put(blk[0..2], 0.01 + r.float(f32) * 0.05);
                 put(blk[2..4], 0.01 + r.float(f32) * 0.05);
@@ -1015,7 +1558,7 @@ fn checkType(comptime t: GgmlType) !void {
 }
 
 test "x8 kernels match per-row kernels" {
-    inline for (.{ GgmlType.q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q4_k, .q5_k, .q6_k }) |t| try checkType(t);
+    inline for (.{ GgmlType.q4_0, .q4_1, .q5_0, .q5_1, .q8_0, .q2_k, .q3_k, .q4_k, .q5_k, .q6_k }) |t| try checkType(t);
 }
 
 test "2-bit coarse scores match the decoded weights" {

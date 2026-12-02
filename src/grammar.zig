@@ -11,38 +11,38 @@ pub const ContainerType = enum {
 };
 
 pub const State = enum {
-    start,                   // Waiting for '{' (or '[' if root is array)
+    start, // Waiting for '{' (or '[' if root is array)
     obj_expect_key_or_close, // Expecting '"' key or '}' (only right after '{')
-    obj_expect_key_only,     // Expecting '"' key (after comma; trailing comma '}' is forbidden)
-    inside_key,              // Inside key string until unescaped '"'
-    obj_expect_colon,        // Expecting ':'
-    expect_value,            // Expecting any value: '"', '{', '[', number, true, false, null
+    obj_expect_key_only, // Expecting '"' key (after comma; trailing comma '}' is forbidden)
+    inside_key, // Inside key string until unescaped '"'
+    obj_expect_colon, // Expecting ':'
+    expect_value, // Expecting any value: '"', '{', '[', number, true, false, null
     arr_expect_val_or_close, // Expecting value or ']' (only right after '[')
-    inside_str_value,        // Inside string value until unescaped '"'
-    inside_num,              // Inside number
-    inside_literal,          // Inside true, false, null
-    expect_comma_or_close,   // Expecting ',' or '}' / ']'
-    finished,                // Root container closed, only whitespace / EOS allowed
+    inside_str_value, // Inside string value until unescaped '"'
+    inside_num, // Inside number
+    inside_literal, // Inside true, false, null
+    expect_comma_or_close, // Expecting ',' or '}' / ']'
+    finished, // Root container closed, only whitespace / EOS allowed
 };
 
 pub const EscapeState = enum {
     none,
     escaped, // Just read '\'
-    hex1,    // After '\u'
-    hex2,    // After '\uX'
-    hex3,    // After '\uXX'
-    hex4,    // After '\uXXX'
+    hex1, // After '\u'
+    hex2, // After '\uX'
+    hex3, // After '\uXX'
+    hex4, // After '\uXXX'
 };
 
 pub const NumState = enum {
-    minus,       // Just read '-'
-    zero,        // Read '0' (can be followed by '.' or 'e'/'E', or end)
-    int_digits,  // Read '1'..'9' (can be followed by more digits, '.', 'e'/'E', or end)
-    dot,         // Just read '.' (MUST be followed by at least one digit)
+    minus, // Just read '-'
+    zero, // Read '0' (can be followed by '.' or 'e'/'E', or end)
+    int_digits, // Read '1'..'9' (can be followed by more digits, '.', 'e'/'E', or end)
+    dot, // Just read '.' (MUST be followed by at least one digit)
     frac_digits, // Read digit after '.' (can be followed by more digits, 'e'/'E', or end)
-    exp,         // Just read 'e' or 'E' (can be followed by '+', '-', or digit)
-    exp_sign,    // Just read '+' or '-' after 'e'/'E' (MUST be followed by at least one digit)
-    exp_digits,  // Read digit in exponent (can be followed by more digits, or end)
+    exp, // Just read 'e' or 'E' (can be followed by '+', '-', or digit)
+    exp_sign, // Just read '+' or '-' after 'e'/'E' (MUST be followed by at least one digit)
+    exp_digits, // Read digit in exponent (can be followed by more digits, or end)
 
     pub fn canTerminate(self: NumState) bool {
         return switch (self) {
@@ -56,6 +56,12 @@ inline fn isHex(b: u8) bool {
     return (b >= '0' and b <= '9') or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F');
 }
 
+inline fn hexVal(b: u8) u16 {
+    if (b >= '0' and b <= '9') return b - '0';
+    if (b >= 'a' and b <= 'f') return b - 'a' + 10;
+    return b - 'A' + 10;
+}
+
 pub const JsonValidator = struct {
     state: State = .start,
     depth: usize = 0,
@@ -65,6 +71,11 @@ pub const JsonValidator = struct {
     lit_expected: [8]u8 = undefined,
     lit_len: u8 = 0,
     lit_idx: u8 = 0,
+    utf8_rem: u8 = 0,
+    utf8_min: u8 = 0x80,
+    utf8_max: u8 = 0xBF,
+    pending_high_surrogate: bool = false,
+    hex_acc: u16 = 0,
     is_object_only: bool = true, // If true, root must be an object '{'
 
     pub fn initObjectOnly() JsonValidator {
@@ -76,12 +87,36 @@ pub const JsonValidator = struct {
     }
 
     pub fn isFinished(self: *const JsonValidator) bool {
-        return self.state == .finished and self.depth == 0;
+        if (self.depth != 0) return false;
+        return self.state == .finished or (self.state == .inside_num and self.num_state.canTerminate());
+    }
+
+    fn resetStringState(self: *JsonValidator) void {
+        self.escape_state = .none;
+        self.utf8_rem = 0;
+        self.utf8_min = 0x80;
+        self.utf8_max = 0xBF;
+        self.hex_acc = 0;
+        self.pending_high_surrogate = false;
     }
 
     fn stepString(self: *JsonValidator, b: u8, next_state: State) bool {
+        if (self.utf8_rem > 0) {
+            if (b < self.utf8_min or b > self.utf8_max) return false;
+            self.utf8_rem -= 1;
+            self.utf8_min = 0x80;
+            self.utf8_max = 0xBF;
+            return true;
+        }
         switch (self.escape_state) {
             .none => {
+                if (self.pending_high_surrogate) {
+                    if (b == '\\') {
+                        self.escape_state = .escaped;
+                        return true;
+                    }
+                    return false;
+                }
                 if (b == '\\') {
                     self.escape_state = .escaped;
                     return true;
@@ -92,54 +127,111 @@ pub const JsonValidator = struct {
                 }
                 // Control characters (< 0x20) in JSON strings are forbidden unless escaped
                 if (b < 0x20) return false;
-                return true;
+                if (b < 0x80) return true;
+                switch (b) {
+                    0xC2...0xDF => {
+                        self.utf8_rem = 1;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                        return true;
+                    },
+                    0xE0 => {
+                        self.utf8_rem = 2;
+                        self.utf8_min = 0xA0;
+                        self.utf8_max = 0xBF;
+                        return true;
+                    },
+                    0xE1...0xEC, 0xEE...0xEF => {
+                        self.utf8_rem = 2;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                        return true;
+                    },
+                    0xED => {
+                        self.utf8_rem = 2;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0x9F;
+                        return true;
+                    },
+                    0xF0 => {
+                        self.utf8_rem = 3;
+                        self.utf8_min = 0x90;
+                        self.utf8_max = 0xBF;
+                        return true;
+                    },
+                    0xF1...0xF3 => {
+                        self.utf8_rem = 3;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0xBF;
+                        return true;
+                    },
+                    0xF4 => {
+                        self.utf8_rem = 3;
+                        self.utf8_min = 0x80;
+                        self.utf8_max = 0x8F;
+                        return true;
+                    },
+                    else => return false,
+                }
             },
             .escaped => {
+                if (self.pending_high_surrogate) {
+                    if (b == 'u') {
+                        self.hex_acc = 0;
+                        self.escape_state = .hex1;
+                        return true;
+                    }
+                    return false;
+                }
                 // RFC 8259: valid escapes are ", \, /, b, f, n, r, t, u
                 if (b == '"' or b == '\\' or b == '/' or b == 'b' or b == 'f' or b == 'n' or b == 'r' or b == 't') {
                     self.escape_state = .none;
                     return true;
                 }
                 if (b == 'u') {
+                    self.hex_acc = 0;
                     self.escape_state = .hex1;
                     return true;
                 }
                 return false;
             },
             .hex1 => {
-                if (isHex(b)) {
-                    self.escape_state = .hex2;
-                    return true;
-                }
-                return false;
+                if (!isHex(b)) return false;
+                self.hex_acc = hexVal(b);
+                self.escape_state = .hex2;
+                return true;
             },
             .hex2 => {
-                if (isHex(b)) {
-                    self.escape_state = .hex3;
-                    return true;
-                }
-                return false;
+                if (!isHex(b)) return false;
+                self.hex_acc = (self.hex_acc << 4) | hexVal(b);
+                self.escape_state = .hex3;
+                return true;
             },
             .hex3 => {
-                if (isHex(b)) {
-                    self.escape_state = .hex4;
-                    return true;
-                }
-                return false;
+                if (!isHex(b)) return false;
+                self.hex_acc = (self.hex_acc << 4) | hexVal(b);
+                self.escape_state = .hex4;
+                return true;
             },
             .hex4 => {
-                if (isHex(b)) {
-                    self.escape_state = .none;
-                    return true;
+                if (!isHex(b)) return false;
+                const cp: u16 = (self.hex_acc << 4) | hexVal(b);
+                if (self.pending_high_surrogate) {
+                    if (cp < 0xDC00 or cp > 0xDFFF) return false;
+                    self.pending_high_surrogate = false;
+                } else {
+                    if (cp >= 0xDC00 and cp <= 0xDFFF) return false;
+                    if (cp >= 0xD800 and cp <= 0xDBFF) self.pending_high_surrogate = true;
                 }
-                return false;
+                self.escape_state = .none;
+                return true;
             },
         }
     }
 
     fn stepValueStart(self: *JsonValidator, b: u8) bool {
         if (b == '"') {
-            self.escape_state = .none;
+            self.resetStringState();
             self.state = .inside_str_value;
             return true;
         }
@@ -202,21 +294,17 @@ pub const JsonValidator = struct {
         switch (self.state) {
             .start => {
                 if (b == ' ' or b == '\t' or b == '\n' or b == '\r') return true;
-                if (b == '{') {
-                    if (self.depth >= self.stack.len) return false;
-                    self.stack[self.depth] = .object;
-                    self.depth += 1;
-                    self.state = .obj_expect_key_or_close;
-                    return true;
+                if (self.is_object_only) {
+                    if (b == '{') {
+                        if (self.depth >= self.stack.len) return false;
+                        self.stack[self.depth] = .object;
+                        self.depth += 1;
+                        self.state = .obj_expect_key_or_close;
+                        return true;
+                    }
+                    return false;
                 }
-                if (!self.is_object_only and b == '[') {
-                    if (self.depth >= self.stack.len) return false;
-                    self.stack[self.depth] = .array;
-                    self.depth += 1;
-                    self.state = .arr_expect_val_or_close;
-                    return true;
-                }
-                return false;
+                return self.stepValueStart(b);
             },
 
             .obj_expect_key_or_close => {
@@ -228,7 +316,7 @@ pub const JsonValidator = struct {
                     return true;
                 }
                 if (b == '"') {
-                    self.escape_state = .none;
+                    self.resetStringState();
                     self.state = .inside_key;
                     return true;
                 }
@@ -239,7 +327,7 @@ pub const JsonValidator = struct {
                 if (b == ' ' or b == '\t' or b == '\n' or b == '\r') return true;
                 // Trailing comma before '}' is forbidden by RFC 8259
                 if (b == '"') {
-                    self.escape_state = .none;
+                    self.resetStringState();
                     self.state = .inside_key;
                     return true;
                 }
@@ -277,7 +365,7 @@ pub const JsonValidator = struct {
             },
 
             .inside_str_value => {
-                return self.stepString(b, .expect_comma_or_close);
+                return self.stepString(b, if (self.depth == 0) .finished else .expect_comma_or_close);
             },
 
             .inside_num => {
@@ -361,7 +449,7 @@ pub const JsonValidator = struct {
                 if (self.lit_idx < self.lit_len and b == self.lit_expected[self.lit_idx]) {
                     self.lit_idx += 1;
                     if (self.lit_idx == self.lit_len) {
-                        self.state = .expect_comma_or_close;
+                        self.state = if (self.depth == 0) .finished else .expect_comma_or_close;
                     }
                     return true;
                 }
@@ -389,7 +477,7 @@ pub const JsonValidator = struct {
     fn stepNumDelimiter(self: *JsonValidator, b: u8) bool {
         if (!self.num_state.canTerminate()) return false;
         if (b == ' ' or b == '\t' or b == '\n' or b == '\r') {
-            self.state = .expect_comma_or_close;
+            self.state = if (self.depth == 0) .finished else .expect_comma_or_close;
             return true;
         }
         if (b == ',') {
@@ -431,8 +519,25 @@ pub const JsonValidator = struct {
 
     /// Tests if candidate token piece can be consumed by the validator.
     /// Returns the updated validator if valid, or null if invalid.
-    pub fn tryConsume(self: JsonValidator, piece: []const u8) ?JsonValidator {
-        var copy = self;
+    pub fn tryConsume(self: *const JsonValidator, piece: []const u8) ?JsonValidator {
+        var copy: JsonValidator = .{
+            .state = self.state,
+            .depth = self.depth,
+            .escape_state = self.escape_state,
+            .num_state = self.num_state,
+            .lit_len = self.lit_len,
+            .lit_idx = self.lit_idx,
+            .utf8_rem = self.utf8_rem,
+            .utf8_min = self.utf8_min,
+            .utf8_max = self.utf8_max,
+            .pending_high_surrogate = self.pending_high_surrogate,
+            .hex_acc = self.hex_acc,
+            .is_object_only = self.is_object_only,
+        };
+        if (self.depth > 0) @memcpy(copy.stack[0..self.depth], self.stack[0..self.depth]);
+        if (self.state == .inside_literal and self.lit_len > 0) {
+            @memcpy(copy.lit_expected[0..self.lit_len], self.lit_expected[0..self.lit_len]);
+        }
         for (piece) |b| {
             if (!copy.stepByte(b)) return null;
         }
@@ -457,9 +562,19 @@ pub const JsonValidator = struct {
         switch (self.state) {
             .start => {
                 for (ws) |b| m[b] = true;
-                if (can_push) {
-                    m['{'] = true;
-                    if (!self.is_object_only) m['['] = true;
+                if (self.is_object_only) {
+                    if (can_push) m['{'] = true;
+                } else {
+                    m['"'] = true;
+                    m['-'] = true;
+                    for ('0'..'9' + 1) |b| m[b] = true;
+                    m['t'] = true;
+                    m['f'] = true;
+                    m['n'] = true;
+                    if (can_push) {
+                        m['{'] = true;
+                        m['['] = true;
+                    }
                 }
             },
             .obj_expect_key_or_close => {
@@ -471,18 +586,43 @@ pub const JsonValidator = struct {
                 for (ws) |b| m[b] = true;
                 m['"'] = true;
             },
-            .inside_key, .inside_str_value => switch (self.escape_state) {
-                .none => {
-                    for (0x20..256) |b| m[b] = true;
-                },
-                .escaped => {
-                    for ("\"\\/bfnrtu") |b| m[b] = true;
-                },
-                .hex1, .hex2, .hex3, .hex4 => {
-                    for ('0'..'9' + 1) |b| m[b] = true;
-                    for ('a'..'f' + 1) |b| m[b] = true;
-                    for ('A'..'F' + 1) |b| m[b] = true;
-                },
+            .inside_key, .inside_str_value => {
+                if (self.utf8_rem > 0) {
+                    for (self.utf8_min..@as(usize, self.utf8_max) + 1) |b| m[b] = true;
+                } else switch (self.escape_state) {
+                    .none => {
+                        if (self.pending_high_surrogate) {
+                            m['\\'] = true;
+                        } else {
+                            for (0x20..0x80) |b| m[b] = true;
+                            for (0xC2..0xF5) |b| m[b] = true;
+                        }
+                    },
+                    .escaped => {
+                        if (self.pending_high_surrogate) {
+                            m['u'] = true;
+                        } else {
+                            for ("\"\\/bfnrtu") |b| m[b] = true;
+                        }
+                    },
+                    .hex1, .hex2, .hex3 => {
+                        for ('0'..'9' + 1) |b| m[b] = true;
+                        for ('a'..'f' + 1) |b| m[b] = true;
+                        for ('A'..'F' + 1) |b| m[b] = true;
+                    },
+                    .hex4 => {
+                        for ([_][2]u8{ .{ '0', '9' }, .{ 'a', 'f' }, .{ 'A', 'F' } }) |rng| {
+                            for (rng[0]..rng[1] + 1) |bi| {
+                                const b: u8 = @intCast(bi);
+                                const cp: u16 = (self.hex_acc << 4) | hexVal(b);
+                                m[b] = if (self.pending_high_surrogate)
+                                    (cp >= 0xDC00 and cp <= 0xDFFF)
+                                else
+                                    (cp < 0xDC00 or cp > 0xDFFF);
+                            }
+                        }
+                    },
+                }
             },
             .obj_expect_colon => {
                 for (ws) |b| m[b] = true;
@@ -572,11 +712,24 @@ pub const JsonValidator = struct {
     /// otherwise uses a 256-byte first-byte filter and plain-string fast path.
     pub fn applyMask(self: *const JsonValidator, logits: []f32, tok: *const Tokenizer, eos_id: ?u32) void {
         const neg_inf = -std.math.inf(f32);
-        const is_fin = self.isFinished();
+        const allow_eos = self.isFinished();
+        const is_fin = self.state == .finished and self.depth == 0;
         const first_ok = if (!is_fin) self.allowedFirstBytes() else undefined;
         const in_plain_str = !is_fin and
             (self.state == .inside_key or self.state == .inside_str_value) and
-            self.escape_state == .none;
+            self.escape_state == .none and
+            self.utf8_rem == 0 and
+            !self.pending_high_surrogate;
+
+        // Pre-mask EOS/EOG once outside the vocab loop when JSON cannot finish yet.
+        if (!allow_eos) {
+            if (eos_id) |eid| if (eid < logits.len) {
+                logits[eid] = neg_inf;
+            };
+            for (tok.eog) |eid| {
+                if (eid < logits.len) logits[eid] = neg_inf;
+            }
+        }
 
         for (logits, 0..) |*l, id_usize| {
             if (l.* == neg_inf) continue;
@@ -585,9 +738,8 @@ pub const JsonValidator = struct {
                 continue;
             }
             const id: u32 = @intCast(id_usize);
+            if (allow_eos and ((eos_id != null and id == eos_id.?) or tok.isEog(id))) continue;
             if (is_fin) {
-                if (eos_id != null and id == eos_id.?) continue;
-                if (tok.isEog(id)) continue;
                 const piece = tok.piece(id);
                 var all_ws = piece.len > 0;
                 for (piece) |b| {
@@ -600,22 +752,17 @@ pub const JsonValidator = struct {
                 continue;
             }
 
-            // Not finished yet: EOS/EOG is forbidden before JSON is properly closed
-            if (tok.isEog(id) or (eos_id != null and id == eos_id.?)) {
-                l.* = neg_inf;
-                continue;
-            }
-
             const piece = tok.piece(id);
             if (piece.len == 0 or !first_ok[piece[0]]) {
                 l.* = neg_inf;
                 continue;
             }
-            if (piece.len == 1) continue;
-            if (in_plain_str) {
+            if (piece.len == 1) {
+                if (piece[0] < 0x80 and self.escape_state != .hex4) continue;
+            } else if (in_plain_str) {
                 var simple = true;
                 for (piece) |b| {
-                    if (b < 0x20 or b == '"' or b == '\\') {
+                    if (b < 0x20 or b >= 0x80 or b == '"' or b == '\\') {
                         simple = false;
                         break;
                     }
@@ -767,9 +914,9 @@ test "JsonValidator.allowedFirstBytes and applyMask match stepByte across all st
 
     // Also verify applyMask matches brute-force tryConsume on diverse multi-byte tokens.
     var pieces = [_][]const u8{
-        "",         "a",          "hello world", "abc\"def", "abc\\n",
-        "\x01bad",  "{",          "{\n  \"k\":", "}",        "]",
-        ", \"x\":", "123",        ".5",          "rue",      "   \t\n",
+        "",         "a",   "hello world", "abc\"def", "abc\\n",
+        "\x01bad",  "{",   "{\n  \"k\":", "}",        "]",
+        ", \"x\":", "123", ".5",          "rue",      "   \t\n",
         "<|eos|>",
     };
     var piece_buf: [128]u8 = undefined;
@@ -821,6 +968,92 @@ test "JsonValidator.allowedFirstBytes and applyMask match stepByte across all st
                 break :blk jv.tryConsume(p) != null;
             };
             try std.testing.expectEqual(expected_valid, got[i] != neg_inf);
+        }
+    }
+}
+
+test "JsonValidator.initAny supports root primitives, root numbers with EOS, and rejects invalid UTF-8 / surrogates" {
+    // 1. All root JSON values under initAny()
+    for ([_][]const u8{ "42", "-3.14e+2", "0", "\"hi\"", "true", "false", "null", "[1, 2]", "{\"a\": 1}", "  123  " }) |doc| {
+        var jv = JsonValidator.initAny();
+        try std.testing.expect(jv.consume(doc));
+        try std.testing.expect(jv.isFinished());
+    }
+    for ([_][]const u8{ "42x", "42,", "42}", "- ", "01", "\"hi\" \"x\"", "true false" }) |bad| {
+        var jv = JsonValidator.initAny();
+        try std.testing.expect(!jv.consume(bad));
+    }
+    {
+        var incomplete = JsonValidator.initAny();
+        try std.testing.expect(incomplete.consume("-"));
+        try std.testing.expect(!incomplete.isFinished());
+    }
+
+    // Root number "42" allows both EOS and continuation like ".5" in applyMask
+    {
+        var vocab_arr = [_][]const u8{ ".", "0", "a", "<|eos|>" };
+        var piece_off = [_]u32{ 0, 1, 2, 3, 10 };
+        var piece_buf: [10]u8 = undefined;
+        @memcpy(piece_buf[0..1], ".");
+        @memcpy(piece_buf[1..2], "0");
+        @memcpy(piece_buf[2..3], "a");
+        @memcpy(piece_buf[3..10], "<|eos|>");
+        var eog_arr = [_]u32{3};
+        const tok: Tokenizer = .{
+            .kind = .bpe,
+            .vocab = &vocab_arr,
+            .types = &.{},
+            .piece_off = &piece_off,
+            .piece_buf = &piece_buf,
+            .specials = &.{},
+            .eog = &eog_arr,
+        };
+        var jv = JsonValidator.initAny();
+        try std.testing.expect(jv.consume("42"));
+        var logits = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+        const neg_inf = -std.math.inf(f32);
+        jv.applyMask(&logits, &tok, 3);
+        try std.testing.expect(logits[0] != neg_inf); // '.' allowed
+        try std.testing.expect(logits[1] != neg_inf); // '0' allowed
+        try std.testing.expectEqual(neg_inf, logits[2]); // 'a' masked
+        try std.testing.expect(logits[3] != neg_inf); // EOS allowed
+    }
+
+    // 2. UTF-8 byte validation inside strings
+    {
+        var ok = JsonValidator.initAny();
+        try std.testing.expect(ok.consume("\"Привіт \xF0\x9F\x9A\x80\""));
+        try std.testing.expect(ok.isFinished());
+
+        for ([_][]const u8{
+            "\"\xC0\xAF\"", // overlong 2-byte
+            "\"\xE0\x80\xAF\"", // overlong 3-byte
+            "\"\xED\xA0\x80\"", // UTF-8 encoded surrogate
+            "\"\xF4\x90\x80\x80\"", // > U+10FFFF
+            "\"\xE2\x82\"", // truncated 3-byte
+            "\"\x80\"", // lone continuation byte
+            "\"\xFF\"", // invalid 0xFF lead byte
+        }) |bad_utf8| {
+            var jv = JsonValidator.initAny();
+            try std.testing.expect(!jv.consume(bad_utf8));
+        }
+    }
+
+    // 3. UTF-16 surrogate pair validation inside \uXXXX escapes
+    {
+        var pair = JsonValidator.initAny();
+        try std.testing.expect(pair.consume("\"\\uD83D\\uDE80\""));
+        try std.testing.expect(pair.isFinished());
+
+        for ([_][]const u8{
+            "\"\\uD83D\"", // lone high surrogate before closing quote
+            "\"\\uD83Da\"", // lone high surrogate before ASCII
+            "\"\\uD83D\\n\"", // lone high surrogate before non-\u escape
+            "\"\\uD83D\\u0041\"", // high surrogate followed by non-low surrogate
+            "\"\\uDE80\"", // lone low surrogate
+        }) |bad_sur| {
+            var jv = JsonValidator.initAny();
+            try std.testing.expect(!jv.consume(bad_sur));
         }
     }
 }

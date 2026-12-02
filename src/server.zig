@@ -27,10 +27,44 @@ pub const ServerConfig = struct {
 const max_header_bytes: usize = 64 * 1024;
 const max_body_bytes: usize = 16 * 1024 * 1024;
 
-fn parseHttpHeaders(headers: []const u8) error{ BadRequest, PayloadTooLarge, NotImplemented }!usize {
+const ParsedHeaders = struct {
+    content_length: usize,
+    expect_continue: bool,
+    cors_start: usize = 0,
+    cors_end: usize = 0,
+};
+
+var next_req_id: std.atomic.Value(u64) = .init(0);
+
+fn nextReqId() u64 {
+    return next_req_id.fetchAdd(1, .monotonic) + 1;
+}
+
+fn readStreamTimeout(io: Io, stream: Io.net.Stream, buf: []u8, timeout: Io.Timeout) !usize {
+    var bufs = [_][]u8{buf};
+    const op: Io.Operation = .{ .net_read = .{
+        .socket_handle = stream.socket.handle,
+        .data = &bufs,
+    } };
+    if (timeout == .none) {
+        return (try (try io.operate(op)).net_read).data_len;
+    }
+    var storage: [1]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    batch.addAt(0, op);
+    try batch.awaitConcurrent(io, timeout);
+    const completion = batch.next() orelse return error.Timeout;
+    return (try completion.result.net_read).data_len;
+}
+
+fn parseHttpHeaders(headers: []const u8) error{ BadRequest, PayloadTooLarge, NotImplemented }!ParsedHeaders {
     var line_it = std.mem.splitScalar(u8, headers, '\n');
     _ = line_it.next(); // request line
     var seen_cl: ?usize = null;
+    var expect_continue = false;
+    var cors_start: usize = 0;
+    var cors_end: usize = 0;
     while (line_it.next()) |raw_line| {
         const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
             raw_line[0 .. raw_line.len - 1]
@@ -40,9 +74,35 @@ fn parseHttpHeaders(headers: []const u8) error{ BadRequest, PayloadTooLarge, Not
         if (line.len >= 18 and std.ascii.eqlIgnoreCase(line[0..18], "transfer-encoding:")) {
             return error.NotImplemented;
         }
+        if (line.len >= 7 and std.ascii.eqlIgnoreCase(line[0..7], "expect:")) {
+            const val_str = std.mem.trim(u8, line[7..], " \t");
+            if (std.ascii.eqlIgnoreCase(val_str, "100-continue")) {
+                expect_continue = true;
+            }
+        }
+        if (line.len >= 31 and std.ascii.eqlIgnoreCase(line[0..31], "access-control-request-headers:")) {
+            const trimmed = std.mem.trim(u8, line[31..], " \t");
+            if (trimmed.len > 0 and trimmed.len <= 1024) {
+                var ok = true;
+                for (trimmed) |ch| {
+                    if (ch < 0x20 or ch == 0x7F) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    const start = @intFromPtr(trimmed.ptr) - @intFromPtr(headers.ptr);
+                    cors_start = start;
+                    cors_end = start + trimmed.len;
+                }
+            }
+        }
         if (line.len >= 15 and std.ascii.eqlIgnoreCase(line[0..15], "content-length:")) {
             const val_str = std.mem.trim(u8, line[15..], " \t");
             if (val_str.len == 0) return error.BadRequest;
+            for (val_str) |ch| {
+                if (ch < '0' or ch > '9') return error.BadRequest;
+            }
             const val = std.fmt.parseInt(usize, val_str, 10) catch |e| switch (e) {
                 error.Overflow => return error.PayloadTooLarge,
                 else => return error.BadRequest,
@@ -55,7 +115,17 @@ fn parseHttpHeaders(headers: []const u8) error{ BadRequest, PayloadTooLarge, Not
             }
         }
     }
-    return seen_cl orelse 0;
+    return .{
+        .content_length = seen_cl orelse 0,
+        .expect_continue = expect_continue,
+        .cors_start = cors_start,
+        .cors_end = cors_end,
+    };
+}
+
+fn unixNow(io: Io) i64 {
+    const ns = std.Io.Clock.real.now(io).nanoseconds;
+    return @intCast(@divFloor(ns, std.time.ns_per_s));
 }
 
 pub fn run(
@@ -64,12 +134,16 @@ pub fn run(
     g: *gen_mod.Gen,
     cfg: ServerConfig,
 ) !void {
-    const addr = try Io.net.IpAddress.parseIp4(cfg.host, cfg.port);
+    const addr = Io.net.IpAddress.parseIp4(cfg.host, cfg.port) catch
+        try Io.net.IpAddress.parseIp6(cfg.host, cfg.port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
+    const is_ipv6 = std.mem.indexOfScalar(u8, cfg.host, ':') != null and !std.mem.startsWith(u8, cfg.host, "[");
+    const open_b = if (is_ipv6) "[" else "";
+    const close_b = if (is_ipv6) "]" else "";
     std.debug.print(
-        \\  zinfer HTTP server listening on http://{s}:{d}
+        \\  zinfer HTTP server listening on http://{s}{s}{s}:{d}
         \\  endpoints:
         \\    POST /v1/chat/completions  (OpenAI-compatible)
         \\    POST /v1/completions       (OpenAI Completions API)
@@ -78,7 +152,7 @@ pub fn run(
         \\    GET  /props                (llama.cpp server properties)
         \\    GET  /health               (Health check)
         \\
-    , .{ cfg.host, cfg.port });
+    , .{ open_b, cfg.host, close_b, cfg.port });
 
     while (true) {
         var stream = listener.accept(io) catch |err| {
@@ -86,7 +160,6 @@ pub fn run(
             continue;
         };
         defer stream.close(io);
-        platform.setSocketTimeouts(stream.socket.handle, cfg.timeout_sec, cfg.timeout_sec);
 
         handleConnection(gpa, io, &stream, g, cfg) catch |err| {
             if (err != error.BrokenPipe and err != error.ConnectionResetByPeer and err != error.EndOfStream and err != error.ConnectionAborted and err != error.WriteFailed) {
@@ -122,12 +195,24 @@ fn handleConnection(
     var writer = stream.writer(io, &out_buf);
 
     var temp_buf: [4096]u8 = undefined;
-    var bufs = [_][]u8{&temp_buf};
     var content_len: ?usize = null;
     var body_start: ?usize = null;
+    var expect_continue_sent = false;
+    var cors_start: usize = 0;
+    var cors_end: usize = 0;
+    const deadline: Io.Timeout = if (cfg.timeout_sec > 0)
+        .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(@intCast(cfg.timeout_sec)), .clock = .awake }) }
+    else
+        .none;
 
     while (true) {
-        const n = try stream.read(io, &bufs);
+        const n = readStreamTimeout(io, stream.*, &temp_buf, deadline) catch |e| switch (e) {
+            error.Timeout => {
+                try sendHttpError(&writer.interface, 408, "request timeout");
+                return;
+            },
+            else => return e,
+        };
         if (n == 0) break;
         try req_list.appendSlice(gpa, temp_buf[0..n]);
 
@@ -142,7 +227,7 @@ fn handleConnection(
                     return;
                 }
                 body_start = bs;
-                content_len = parseHttpHeaders(req_list.items[0..bs]) catch |e| switch (e) {
+                const hdrs = parseHttpHeaders(req_list.items[0..bs]) catch |e| switch (e) {
                     error.BadRequest => {
                         try sendHttpError(&writer.interface, 400, "invalid Content-Length");
                         return;
@@ -156,6 +241,16 @@ fn handleConnection(
                         return;
                     },
                 };
+                content_len = hdrs.content_length;
+                cors_start = hdrs.cors_start;
+                cors_end = hdrs.cors_end;
+                if (hdrs.expect_continue and hdrs.content_length > 0 and !expect_continue_sent) {
+                    expect_continue_sent = true;
+                    if (req_list.items.len - bs < hdrs.content_length) {
+                        try writer.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+                        try writer.interface.flush();
+                    }
+                }
             } else if (req_list.items.len > max_header_bytes) {
                 try sendHttpError(&writer.interface, 431, "request headers too large");
                 return;
@@ -164,11 +259,11 @@ fn handleConnection(
 
         if (body_start) |bs| {
             const cl = content_len orelse 0;
-            const body_received = req_list.items.len - bs;
-            if (body_received > max_body_bytes) {
+            if (cl > max_body_bytes) {
                 try sendHttpError(&writer.interface, 413, "request body too large");
                 return;
             }
+            const body_received = req_list.items.len - bs;
             if (body_received >= cl) break;
         }
     }
@@ -203,16 +298,20 @@ fn handleConnection(
 
     // Handle OPTIONS (CORS preflight)
     if (std.mem.eql(u8, method, "OPTIONS")) {
-        try writer.interface.writeAll(
+        const allow_headers = if (cors_end > cors_start) req[cors_start..cors_end] else "Content-Type, Authorization";
+        try writer.interface.print(
             "HTTP/1.1 204 No Content\r\n" ++
                 "Access-Control-Allow-Origin: *\r\n" ++
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" ++
-                "Access-Control-Allow-Headers: *\r\n" ++
+                "Access-Control-Allow-Headers: {s}\r\n" ++
                 "Connection: close\r\n\r\n",
+            .{allow_headers},
         );
         try writer.interface.flush();
         return;
     }
+
+    const created = unixNow(io);
 
     // 1. GET /v1/models or /models
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/v1/models") or std.mem.eql(u8, path, "/models"))) {
@@ -221,7 +320,7 @@ fn handleConnection(
         defer body_alloc.deinit();
         try body_alloc.writer.writeAll(json_prefix);
         try writeJsonEscaped(&body_alloc.writer, cfg.model_id);
-        try body_alloc.writer.print("\",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"zinfer\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ g.st.ctx, g.st.model.cfg.ctx_train });
+        try body_alloc.writer.print("\",\"object\":\"model\",\"created\":{d},\"owned_by\":\"zinfer\",\"meta\":{{\"n_ctx\":{d},\"n_ctx_train\":{d}}}}}]}}", .{ created, g.st.ctx, g.st.model.cfg.ctx_train });
         try sendJsonOk(&writer.interface, body_alloc.writer.buffered());
         return;
     }
@@ -243,10 +342,10 @@ fn handleConnection(
         return;
     }
 
-    // 4. POST /v1/completions or /completions
-    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/completions") or std.mem.eql(u8, path, "/completions"))) {
+    // 4. POST /v1/completions, /completions, or /completion
+    if (std.mem.eql(u8, method, "POST") and (std.mem.eql(u8, path, "/v1/completions") or std.mem.eql(u8, path, "/completions") or std.mem.eql(u8, path, "/completion"))) {
         const body = req[bs .. bs + cl];
-        try handleTextCompletion(gpa, &writer.interface, body, g);
+        try handleTextCompletion(gpa, &writer.interface, body, g, cfg, created);
         return;
     }
 
@@ -259,7 +358,7 @@ fn handleConnection(
         const body = req[bs .. bs + cl];
         const is_responses_api = std.mem.indexOf(u8, path, "responses") != null;
 
-        try handleChatCompletion(gpa, &writer.interface, body, g, cfg, is_responses_api);
+        try handleChatCompletion(gpa, &writer.interface, body, g, cfg, created, is_responses_api);
         return;
     }
 
@@ -271,6 +370,7 @@ fn sendHttpError(w: *Io.Writer, status_code: u16, message: []const u8) !void {
     const status_text = switch (status_code) {
         400 => "Bad Request",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
@@ -278,11 +378,12 @@ fn sendHttpError(w: *Io.Writer, status_code: u16, message: []const u8) !void {
         501 => "Not Implemented",
         else => "Error",
     };
+    const err_type = if (status_code >= 500) "server_error" else "invalid_request_error";
     var body_buf: [1024]u8 = undefined;
     var body_w: Io.Writer = .fixed(&body_buf);
     try body_w.writeAll("{\"error\":{\"message\":\"");
     try writeJsonEscaped(&body_w, message);
-    try body_w.print("\",\"type\":\"invalid_request_error\",\"code\":{d}}}}}\n", .{status_code});
+    try body_w.print("\",\"type\":\"{s}\",\"code\":{d}}}}}\n", .{ err_type, status_code });
     const body = body_w.buffered();
 
     try w.print(
@@ -297,22 +398,38 @@ fn sendHttpError(w: *Io.Writer, status_code: u16, message: []const u8) !void {
 }
 
 fn writeJsonEscaped(w: *Io.Writer, str: []const u8) !void {
-    for (str) |c| {
-        switch (c) {
-            '\\' => try w.writeAll("\\\\"),
-            '"' => try w.writeAll("\\\""),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0C => try w.writeAll("\\f"),
-            0x00...0x07, 0x0B, 0x0E...0x1F => {
-                var hex_buf: [6]u8 = undefined;
-                _ = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c}) catch unreachable;
-                try w.writeAll(&hex_buf);
-            },
-            else => try w.writeByte(c),
+    var i: usize = 0;
+    while (i < str.len) {
+        const c = str[i];
+        if (c < 0x80) {
+            switch (c) {
+                '\\' => try w.writeAll("\\\\"),
+                '"' => try w.writeAll("\\\""),
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                0x08 => try w.writeAll("\\b"),
+                0x0C => try w.writeAll("\\f"),
+                0x00...0x07, 0x0B, 0x0E...0x1F => {
+                    var hex_buf: [6]u8 = undefined;
+                    _ = std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c}) catch unreachable;
+                    try w.writeAll(&hex_buf);
+                },
+                else => try w.writeByte(c),
+            }
+            i += 1;
+            continue;
         }
+        const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 0;
+        if (seq_len >= 2 and i + seq_len <= str.len) {
+            if (std.unicode.utf8Decode(str[i .. i + seq_len])) |_| {
+                try w.writeAll(str[i .. i + seq_len]);
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        try w.writeAll("\xEF\xBF\xBD");
+        i += 1;
     }
 }
 
@@ -323,6 +440,9 @@ const SseKind = enum { chat, responses, completions };
 const SseSink = struct {
     w: *Io.Writer,
     kind: SseKind,
+    req_id: u64 = 1,
+    model_id: []const u8 = "zinfer",
+    created: i64 = 1700000000,
     utf8: gen_mod.Utf8StreamBuf = .{},
 
     pub fn emit(s: *SseSink, bytes: []const u8) !void {
@@ -335,18 +455,27 @@ const SseSink = struct {
 
     fn emitChunk(s: *SseSink, bytes: []const u8) !void {
         if (bytes.len == 0) return;
-        const prefix = switch (s.kind) {
-            .responses => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"",
-            .chat => "data: {\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
-            .completions => "data: {\"id\":\"cmpl-zinfer\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"",
-        };
-        const suffix = switch (s.kind) {
-            .responses => "\"}\n\n",
-            .chat, .completions => "\"},\"finish_reason\":null}]}\n\n",
-        };
-        try s.w.writeAll(prefix);
-        try writeJsonEscaped(s.w, bytes);
-        try s.w.writeAll(suffix);
+        switch (s.kind) {
+            .responses => {
+                try s.w.writeAll("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"");
+                try writeJsonEscaped(s.w, bytes);
+                try s.w.writeAll("\"}\n\n");
+            },
+            .chat => {
+                try s.w.print("data: {{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ s.req_id, s.created });
+                try writeJsonEscaped(s.w, s.model_id);
+                try s.w.writeAll("\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+                try writeJsonEscaped(s.w, bytes);
+                try s.w.writeAll("\"},\"finish_reason\":null}]}\n\n");
+            },
+            .completions => {
+                try s.w.print("data: {{\"id\":\"cmpl-zinfer-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ s.req_id, s.created });
+                try writeJsonEscaped(s.w, s.model_id);
+                try s.w.writeAll("\",\"choices\":[{\"index\":0,\"text\":\"");
+                try writeJsonEscaped(s.w, bytes);
+                try s.w.writeAll("\",\"finish_reason\":null}]}\n\n");
+            },
+        }
         try s.w.flush();
     }
 };
@@ -412,6 +541,7 @@ pub fn parseStopSeqs(obj: std.json.ObjectMap, buf: *[gen_mod.max_stop_seqs][]con
 const RequestOpts = struct {
     stream: bool,
     max_tokens: usize,
+    seeded: bool,
 };
 
 fn applyRequestOptions(
@@ -425,16 +555,30 @@ fn applyRequestOptions(
         if (sv == .bool) stream_mode = sv.bool;
     }
 
-    var max_tokens: usize = 1024;
-    if (obj.get("max_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) {
-            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
-        }
-    } else if (obj.get("max_output_tokens")) |mt| {
-        if (mt == .integer and mt.integer > 0) {
-            if (std.math.cast(usize, mt.integer)) |v| max_tokens = v;
+    var maybe_max_tokens: ?usize = null;
+    for ([_][]const u8{ "max_tokens", "max_completion_tokens", "max_output_tokens", "n_predict" }) |k| {
+        if (obj.get(k)) |mt| {
+            if (mt == .null) continue;
+            if (mt != .integer) {
+                try sendHttpError(w, 400, "token limit must be an integer");
+                return null;
+            }
+            const is_n_predict = std.mem.eql(u8, k, "n_predict");
+            if (is_n_predict and (mt.integer == -1 or mt.integer == 0)) {
+                if (maybe_max_tokens == null) maybe_max_tokens = 0;
+            } else if (mt.integer > 0) {
+                const cast_v = std.math.cast(usize, mt.integer) orelse {
+                    try sendHttpError(w, 400, "token limit out of range");
+                    return null;
+                };
+                if (maybe_max_tokens == null) maybe_max_tokens = cast_v;
+            } else {
+                try sendHttpError(w, 400, if (is_n_predict) "n_predict must be >= -1" else "max_tokens must be > 0");
+                return null;
+            }
         }
     }
+    const max_tokens = maybe_max_tokens orelse 1024;
 
     if (obj.get("draft") orelse obj.get("lookup")) |dv| {
         if (dv == .integer and dv.integer >= 0) {
@@ -507,21 +651,34 @@ fn applyRequestOptions(
             if (std.math.cast(usize, mk.integer)) |v| g.smp.p.xtc_min_keep = v;
         }
     }
+    var seeded = false;
     if (obj.get("seed")) |sd| {
-        if (sd == .integer and sd.integer >= 0) g.smp.rng = .init(@intCast(sd.integer));
+        if (sd == .integer and sd.integer >= 0) {
+            g.smp.rng = .init(@intCast(sd.integer));
+            seeded = true;
+        }
+    }
+    if (g.draft_st != null) if (g.draft_smp) |ds| {
+        ds.p = g.smp.p;
+        if (seeded) ds.rng = g.smp.rng;
+    };
+
+    if (obj.get("stop")) |sv| {
+        if (sv != .null) g.stop_seqs = parseStopSeqs(obj, stop_buf);
     }
 
-    g.stop_seqs = parseStopSeqs(obj, stop_buf);
-
-    g.json_validator = null;
     if (obj.get("response_format")) |rf| {
-        if (rf == .object) {
+        if (rf == .null) {
+            // Leave server-level default untouched when null
+        } else if (rf == .object) {
             if (rf.object.get("type")) |t_val| {
                 if (t_val == .string) {
                     if (std.mem.eql(u8, t_val.string, "json_object")) {
                         g.json_validator = gen_mod.grammar_mod.JsonValidator.initObjectOnly();
                     } else if (std.mem.eql(u8, t_val.string, "json_any")) {
                         g.json_validator = gen_mod.grammar_mod.JsonValidator.initAny();
+                    } else if (std.mem.eql(u8, t_val.string, "text")) {
+                        g.json_validator = null;
                     } else if (std.mem.eql(u8, t_val.string, "json_schema")) {
                         try sendHttpError(w, 400, "custom json_schema is not supported; use response_format: {\"type\": \"json_object\"} or \"json_any\"");
                         return null;
@@ -531,21 +688,70 @@ fn applyRequestOptions(
         }
     }
 
-    return .{ .stream = stream_mode, .max_tokens = max_tokens };
+    return .{ .stream = stream_mode, .max_tokens = max_tokens, .seeded = seeded };
+}
+
+const PromptInput = union(enum) {
+    text: []const u8,
+    chat: *const chat_mod.Writer,
+};
+
+fn writeResponsesStartEvents(w: *Io.Writer, req_id: u64) !void {
+    try w.print(
+        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp-zinfer-{d}\",\"object\":\"response\",\"status\":\"in_progress\"}}}}\n\n",
+        .{req_id},
+    );
+    try w.writeAll("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n");
+    try w.writeAll("event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}\n\n");
+}
+
+fn writeResponsesEndEvent(w: *Io.Writer, req_id: u64, resp_status: []const u8) !void {
+    const ev_name = if (std.mem.eql(u8, resp_status, "incomplete")) "response.incomplete" else "response.completed";
+    try w.print("event: {s}\ndata: {{\"type\":\"{s}\",\"response\":{{\"id\":\"resp-zinfer-{d}\",\"status\":\"{s}\"}}}}\n\n", .{ ev_name, ev_name, req_id, resp_status });
+}
+
+fn writeResponsesBody(
+    w: *Io.Writer,
+    req_id: u64,
+    created: i64,
+    model_id: []const u8,
+    resp_status: []const u8,
+    text: []const u8,
+    input_tokens: usize,
+    output_tokens: usize,
+) !void {
+    try w.print(
+        "{{\"id\":\"resp-zinfer-{d}\",\"object\":\"response\",\"created_at\":{d},\"model\":\"",
+        .{ req_id, created },
+    );
+    try writeJsonEscaped(w, model_id);
+    try w.print("\",\"status\":\"{s}\",\"output_text\":\"", .{resp_status});
+    try writeJsonEscaped(w, text);
+    try w.writeAll("\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"");
+    try writeJsonEscaped(w, text);
+    try w.writeAll("\"}]}],\"usage\":{\"input_tokens\":");
+    try w.print("{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}", .{
+        input_tokens, output_tokens, input_tokens + output_tokens,
+    });
 }
 
 fn runEndpoint(
     gpa: std.mem.Allocator,
     w: *Io.Writer,
     g: *gen_mod.Gen,
-    prompt_text: []const u8,
+    prompt: PromptInput,
     opts: RequestOpts,
+    cfg: ServerConfig,
+    created: i64,
     kind: SseKind,
 ) !void {
     const tok = g.tok;
     var tokens: std.ArrayList(u32) = .empty;
     defer tokens.deinit(gpa);
-    try tok.encode(gpa, prompt_text, true, true, &tokens);
+    switch (prompt) {
+        .text => |t| try tok.encode(gpa, t, true, true, &tokens),
+        .chat => |cw| try cw.encodeTokens(tok, gpa, true, &tokens),
+    }
 
     if (tokens.items.len == 0) {
         try sendHttpError(w, 400, "prompt produced no tokens");
@@ -557,6 +763,7 @@ fn runEndpoint(
         return;
     }
 
+    const req_id = nextReqId();
     // The prefix shared with the previous request stays in the cache.
     g.stats = .{};
 
@@ -569,18 +776,17 @@ fn runEndpoint(
                 "Access-Control-Allow-Origin: *\r\n\r\n",
         );
         switch (kind) {
-            .responses => {
-                try w.writeAll("data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n");
-                try w.writeAll("data: {\"type\":\"response.content_part.added\",\"part\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
-            },
+            .responses => try writeResponsesStartEvents(w, req_id),
             .chat => {
-                try w.writeAll("data: {\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
+                try w.print("data: {{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ req_id, created });
+                try writeJsonEscaped(w, cfg.model_id);
+                try w.writeAll("\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
             },
             .completions => {},
         }
         try w.flush();
 
-        var sink: SseSink = .{ .w = w, .kind = kind };
+        var sink: SseSink = .{ .w = w, .kind = kind, .req_id = req_id, .model_id = cfg.model_id, .created = created };
         var finish_reason: []const u8 = "stop";
         const eog = g.runPrompt(tokens.items, opts.max_tokens, &sink) catch |e| switch (e) {
             error.ContextFull => blk: {
@@ -592,12 +798,22 @@ fn runEndpoint(
         if (eog == null and !g.stopped_by_seq) finish_reason = "length";
         try sink.flushPending();
 
+        const resp_status = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
         switch (kind) {
-            .responses => try w.writeAll("data: {\"type\":\"response.completed\"}\n\n"),
-            .chat => try w.print("data: {{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion.chunk\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason}),
-            .completions => try w.print("data: {{\"id\":\"cmpl-zinfer\",\"object\":\"text_completion\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason}),
+            .responses => try writeResponsesEndEvent(w, req_id, resp_status),
+            .chat => {
+                try w.print("data: {{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion.chunk\",\"created\":{d},\"model\":\"", .{ req_id, created });
+                try writeJsonEscaped(w, cfg.model_id);
+                try w.print("\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason});
+                try w.writeAll("data: [DONE]\n\n");
+            },
+            .completions => {
+                try w.print("data: {{\"id\":\"cmpl-zinfer-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"", .{ req_id, created });
+                try writeJsonEscaped(w, cfg.model_id);
+                try w.print("\",\"choices\":[{{\"index\":0,\"text\":\"\",\"finish_reason\":\"{s}\"}}]}}\n\n", .{finish_reason});
+                try w.writeAll("data: [DONE]\n\n");
+            },
         }
-        try w.writeAll("data: [DONE]\n\n");
         try w.flush();
     } else {
         var resp_text: std.ArrayList(u8) = .empty;
@@ -617,22 +833,25 @@ fn runEndpoint(
 
         var resp_alloc: Io.Writer.Allocating = .init(gpa);
         defer resp_alloc.deinit();
+        const resp_status = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
         switch (kind) {
-            .responses => {
-                try resp_alloc.writer.writeAll(
-                    "{\"id\":\"resp-zinfer\",\"object\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"",
-                );
-                try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
-                try resp_alloc.writer.writeAll("\"}]}],\"usage\":{\"input_tokens\":");
-                try resp_alloc.writer.print(
-                    "{d},\"output_tokens\":{d},\"total_tokens\":{d}}}}}",
-                    .{ tokens.items.len, g.stats.n_gen, tokens.items.len + g.stats.n_gen },
-                );
-            },
+            .responses => try writeResponsesBody(
+                &resp_alloc.writer,
+                req_id,
+                created,
+                cfg.model_id,
+                resp_status,
+                resp_text.items,
+                tokens.items.len,
+                g.stats.n_gen,
+            ),
             .chat => {
-                try resp_alloc.writer.writeAll(
-                    "{\"id\":\"chatcmpl-zinfer\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
+                try resp_alloc.writer.print(
+                    "{{\"id\":\"chatcmpl-zinfer-{d}\",\"object\":\"chat.completion\",\"created\":{d},\"model\":\"",
+                    .{ req_id, created },
                 );
+                try writeJsonEscaped(&resp_alloc.writer, cfg.model_id);
+                try resp_alloc.writer.writeAll("\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"");
                 try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
                 try resp_alloc.writer.writeAll("\"},\"finish_reason\":\"");
                 try resp_alloc.writer.writeAll(finish_reason);
@@ -643,9 +862,12 @@ fn runEndpoint(
                 );
             },
             .completions => {
-                try resp_alloc.writer.writeAll(
-                    "{\"id\":\"cmpl-zinfer\",\"object\":\"text_completion\",\"choices\":[{\"index\":0,\"text\":\"",
+                try resp_alloc.writer.print(
+                    "{{\"id\":\"cmpl-zinfer-{d}\",\"object\":\"text_completion\",\"created\":{d},\"model\":\"",
+                    .{ req_id, created },
                 );
+                try writeJsonEscaped(&resp_alloc.writer, cfg.model_id);
+                try resp_alloc.writer.writeAll("\",\"choices\":[{\"index\":0,\"text\":\"");
                 try writeJsonEscaped(&resp_alloc.writer, resp_text.items);
                 try resp_alloc.writer.writeAll("\",\"finish_reason\":\"");
                 try resp_alloc.writer.writeAll(finish_reason);
@@ -666,6 +888,8 @@ fn handleTextCompletion(
     w: *Io.Writer,
     body: []const u8,
     g: *gen_mod.Gen,
+    cfg: ServerConfig,
+    created: i64,
 ) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch |err| {
         std.debug.print("JSON parse error: {s}\n", .{@errorName(err)});
@@ -682,15 +906,31 @@ fn handleTextCompletion(
 
     const orig_params = g.smp.p;
     defer g.smp.p = orig_params;
+    const orig_draft_params: ?@TypeOf(g.smp.p) = if (g.draft_st != null) (if (g.draft_smp) |ds| ds.p else null) else null;
+    defer if (orig_draft_params) |dp| {
+        if (g.draft_st != null) if (g.draft_smp) |ds| {
+            ds.p = dp;
+        };
+    };
     const orig_draft_k = g.draft_k;
     defer g.draft_k = orig_draft_k;
     const orig_rng = g.smp.rng;
-    defer g.smp.rng = orig_rng;
-    defer g.json_validator = null;
-    defer g.stop_seqs = &.{};
+    const orig_draft_rng: ?@TypeOf(g.smp.rng) = if (g.draft_st != null) (if (g.draft_smp) |ds| ds.rng else null) else null;
+    const orig_validator = g.json_validator;
+    defer g.json_validator = orig_validator;
+    const orig_stops = g.stop_seqs;
+    defer g.stop_seqs = orig_stops;
 
     var stop_buf: [gen_mod.max_stop_seqs][]const u8 = undefined;
     const opts = (try applyRequestOptions(w, root.object, g, &stop_buf)) orelse return;
+    defer if (opts.seeded) {
+        g.smp.rng = orig_rng;
+        if (orig_draft_rng) |dr| {
+            if (g.draft_st != null) if (g.draft_smp) |ds| {
+                ds.rng = dr;
+            };
+        }
+    };
 
     const prompt_val = root.object.get("prompt") orelse {
         try sendHttpError(w, 400, "missing required field 'prompt'");
@@ -700,7 +940,47 @@ fn handleTextCompletion(
         try sendHttpError(w, 400, "field 'prompt' must be a string");
         return;
     }
-    try runEndpoint(gpa, w, g, prompt_val.string, opts, .completions);
+    try runEndpoint(gpa, w, g, .{ .text = prompt_val.string }, opts, cfg, created, .completions);
+}
+
+fn appendChatMessages(
+    gpa: std.mem.Allocator,
+    w: *Io.Writer,
+    chat: *chat_mod.Writer,
+    items: []const std.json.Value,
+    field_name: []const u8,
+) !bool {
+    var text_buf: std.ArrayList(u8) = .empty;
+    defer text_buf.deinit(gpa);
+    for (items) |item| {
+        if (item != .object) {
+            try sendHttpError(w, 400, if (std.mem.eql(u8, field_name, "messages")) "each item in 'messages' must be an object" else "each item in 'input' must be an object");
+            return false;
+        }
+        const role_val = item.object.get("role") orelse {
+            try sendHttpError(w, 400, "message object missing required field 'role'");
+            return false;
+        };
+        if (role_val != .string or role_val.string.len == 0) {
+            try sendHttpError(w, 400, "message 'role' must be a non-empty string");
+            return false;
+        }
+        const content_val = item.object.get("content") orelse {
+            try sendHttpError(w, 400, "message object missing required field 'content'");
+            return false;
+        };
+        text_buf.clearRetainingCapacity();
+        switch (content_val) {
+            .string, .array => try extractTextContent(gpa, content_val, &text_buf),
+            .null => {},
+            else => {
+                try sendHttpError(w, 400, "message 'content' must be a string, array, or null");
+                return false;
+            },
+        }
+        try chat.turn(role_val.string, text_buf.items);
+    }
+    return true;
 }
 
 fn handleChatCompletion(
@@ -709,6 +989,7 @@ fn handleChatCompletion(
     body: []const u8,
     g: *gen_mod.Gen,
     cfg: ServerConfig,
+    created: i64,
     is_responses_api: bool,
 ) !void {
     const tok = g.tok;
@@ -727,15 +1008,31 @@ fn handleChatCompletion(
 
     const orig_params = g.smp.p;
     defer g.smp.p = orig_params;
+    const orig_draft_params: ?@TypeOf(g.smp.p) = if (g.draft_st != null) (if (g.draft_smp) |ds| ds.p else null) else null;
+    defer if (orig_draft_params) |dp| {
+        if (g.draft_st != null) if (g.draft_smp) |ds| {
+            ds.p = dp;
+        };
+    };
     const orig_draft_k = g.draft_k;
     defer g.draft_k = orig_draft_k;
     const orig_rng = g.smp.rng;
-    defer g.smp.rng = orig_rng;
-    defer g.json_validator = null;
-    defer g.stop_seqs = &.{};
+    const orig_draft_rng: ?@TypeOf(g.smp.rng) = if (g.draft_st != null) (if (g.draft_smp) |ds| ds.rng else null) else null;
+    const orig_validator = g.json_validator;
+    defer g.json_validator = orig_validator;
+    const orig_stops = g.stop_seqs;
+    defer g.stop_seqs = orig_stops;
 
     var stop_buf: [gen_mod.max_stop_seqs][]const u8 = undefined;
     const opts = (try applyRequestOptions(w, root.object, g, &stop_buf)) orelse return;
+    defer if (opts.seeded) {
+        g.smp.rng = orig_rng;
+        if (orig_draft_rng) |dr| {
+            if (g.draft_st != null) if (g.draft_smp) |ds| {
+                ds.rng = dr;
+            };
+        }
+    };
 
     var prompt_text: std.ArrayList(u8) = .empty;
     defer prompt_text.deinit(gpa);
@@ -743,6 +1040,12 @@ fn handleChatCompletion(
     var chat: chat_mod.Writer = .{ .gpa = gpa, .buf = &prompt_text, .tpl = .detect(tok) };
     defer chat.deinit();
     try chat.begin();
+
+    if (root.object.get("instructions")) |inst| {
+        if (inst == .string and inst.string.len > 0) {
+            try chat.turn("system", inst.string);
+        }
+    }
 
     if (root.object.get("messages")) |msgs_val| {
         if (msgs_val != .array) {
@@ -753,34 +1056,16 @@ fn handleChatCompletion(
             try sendHttpError(w, 400, "field 'messages' must not be empty");
             return;
         }
-        var text_buf: std.ArrayList(u8) = .empty;
-        defer text_buf.deinit(gpa);
-        for (msgs_val.array.items) |item| {
-            if (item != .object) continue;
-            const role_val = item.object.get("role") orelse continue;
-            const content_val = item.object.get("content") orelse continue;
-            if (role_val != .string) continue;
-
-            text_buf.clearRetainingCapacity();
-            try extractTextContent(gpa, content_val, &text_buf);
-            try chat.turn(role_val.string, text_buf.items);
-        }
+        if (!try appendChatMessages(gpa, w, &chat, msgs_val.array.items, "messages")) return;
     } else if (root.object.get("input")) |inp_val| {
         if (inp_val == .string) {
             try chat.turn("user", inp_val.string);
         } else if (inp_val == .array) {
-            var text_buf: std.ArrayList(u8) = .empty;
-            defer text_buf.deinit(gpa);
-            for (inp_val.array.items) |item| {
-                if (item != .object) continue;
-                const role_val = item.object.get("role") orelse continue;
-                const content_val = item.object.get("content") orelse continue;
-                if (role_val != .string) continue;
-
-                text_buf.clearRetainingCapacity();
-                try extractTextContent(gpa, content_val, &text_buf);
-                try chat.turn(role_val.string, text_buf.items);
+            if (inp_val.array.items.len == 0) {
+                try sendHttpError(w, 400, "field 'input' must not be empty");
+                return;
             }
+            if (!try appendChatMessages(gpa, w, &chat, inp_val.array.items, "input")) return;
         } else {
             try sendHttpError(w, 400, "field 'input' must be a string or an array");
             return;
@@ -791,48 +1076,205 @@ fn handleChatCompletion(
     }
     try chat.assistantHeader(chat_mod.hasThinkSwitch(tok, g.st.model.file.getString("tokenizer.chat_template")), cfg.no_think);
 
-    try runEndpoint(gpa, w, g, prompt_text.items, opts, if (is_responses_api) .responses else .chat);
+    try runEndpoint(gpa, w, g, .{ .chat = &chat }, opts, cfg, created, if (is_responses_api) .responses else .chat);
 }
 
-test "parseHttpHeaders validates Content-Length and Transfer-Encoding" {
-    try std.testing.expectEqual(@as(usize, 42), try parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\n\r\n"));
-    try std.testing.expectEqual(@as(usize, 42), try parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 42\r\nContent-Length: 42\r\n\r\n"));
-    try std.testing.expectEqual(@as(usize, 0), try parseHttpHeaders("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+test "parseHttpHeaders validates Content-Length, Expect, and Transfer-Encoding" {
+    const h1 = try parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nExpect: 100-Continue\r\n\r\n");
+    try std.testing.expectEqual(@as(usize, 42), h1.content_length);
+    try std.testing.expect(h1.expect_continue);
+
+    const h2 = try parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 42\r\nContent-Length: 42\r\n\r\n");
+    try std.testing.expectEqual(@as(usize, 42), h2.content_length);
+    try std.testing.expect(!h2.expect_continue);
+
+    const h3 = try parseHttpHeaders("GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    try std.testing.expectEqual(@as(usize, 0), h3.content_length);
+    try std.testing.expect(!h3.expect_continue);
 
     try std.testing.expectError(error.PayloadTooLarge, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"));
     try std.testing.expectError(error.PayloadTooLarge, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 16777217\r\n\r\n"));
+    try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: -1\r\n\r\n"));
+    try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: +42\r\n\r\n"));
     try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: abc\r\n\r\n"));
     try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: \r\n\r\n"));
     try std.testing.expectError(error.BadRequest, parseHttpHeaders("POST /x HTTP/1.1\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n"));
     try std.testing.expectError(error.NotImplemented, parseHttpHeaders("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"));
 }
 
-test "writeJsonEscaped escapes quotes, backslashes, and control characters" {
+test "writeJsonEscaped escapes controls and sanitizes invalid UTF-8" {
     const gpa = std.testing.allocator;
     var alloc_w: Io.Writer.Allocating = .init(gpa);
     defer alloc_w.deinit();
 
     try writeJsonEscaped(&alloc_w.writer, "a\"b\\c\n\r\t\x08\x0c\x01");
     try std.testing.expectEqualStrings("a\\\"b\\\\c\\n\\r\\t\\b\\f\\u0001", alloc_w.writer.buffered());
+
+    var bad_w: Io.Writer.Allocating = .init(gpa);
+    defer bad_w.deinit();
+    try writeJsonEscaped(&bad_w.writer, "ok\xFF\xFE!");
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bad_w.writer.buffered()));
+    try std.testing.expectEqualStrings("ok\xEF\xBF\xBD\xEF\xBF\xBD!", bad_w.writer.buffered());
 }
 
-test "SseSink emits intact multi-byte UTF-8 across chunk splits" {
+test "SseSink emits valid JSON SSE chunks across all kinds and intact UTF-8" {
     const gpa = std.testing.allocator;
     var alloc_w: Io.Writer.Allocating = .init(gpa);
     defer alloc_w.deinit();
 
-    var sink: SseSink = .{ .w = &alloc_w.writer, .kind = .chat };
-    const text = "Привіт🚀";
-    try sink.emit(text[0..1]);
-    try sink.emit(text[1..5]);
-    try sink.emit(text[5..13]);
-    try sink.emit(text[13..]);
-    try sink.flushPending();
+    // Multi-byte UTF-8 across chunk splits (.chat)
+    {
+        var sink: SseSink = .{ .w = &alloc_w.writer, .kind = .chat, .model_id = "gemma\"test", .created = 123456 };
+        const text = "Привіт🚀";
+        try sink.emit(text[0..1]);
+        try sink.emit(text[1..5]);
+        try sink.emit(text[5..13]);
+        try sink.emit(text[13..]);
+        try sink.flushPending();
 
-    const out = alloc_w.writer.buffered();
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"content\":\"П\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"content\":\"🚀\"") != null);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+        const out = alloc_w.writer.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"content\":\"П\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"content\":\"🚀\"") != null);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+
+        var it = std.mem.splitSequence(u8, out, "\n\n");
+        var count: usize = 0;
+        while (it.next()) |line| {
+            if (line.len == 0) continue;
+            try std.testing.expect(std.mem.startsWith(u8, line, "data: "));
+            var p = try std.json.parseFromSlice(std.json.Value, gpa, line[6..], .{});
+            defer p.deinit();
+            try std.testing.expectEqualStrings("gemma\"test", p.value.object.get("model").?.string);
+            try std.testing.expectEqual(@as(i64, 123456), p.value.object.get("created").?.integer);
+            count += 1;
+        }
+        try std.testing.expect(count >= 2);
+    }
+
+    // Validate .completions and .responses SSE chunks parse as valid JSON
+    for ([_]SseKind{ .completions, .responses }) |kind| {
+        var w: Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+        var sink: SseSink = .{ .w = &w.writer, .kind = kind, .req_id = 7, .model_id = "m1", .created = 99 };
+        try sink.emit("hello \"world\"");
+        try sink.flushPending();
+        const out = std.mem.trimEnd(u8, w.writer.buffered(), "\n");
+        if (kind == .completions) {
+            try std.testing.expect(std.mem.startsWith(u8, out, "data: "));
+            var p = try std.json.parseFromSlice(std.json.Value, gpa, out[6..], .{});
+            defer p.deinit();
+            try std.testing.expectEqualStrings("cmpl-zinfer-7", p.value.object.get("id").?.string);
+            try std.testing.expectEqualStrings("hello \"world\"", p.value.object.get("choices").?.array.items[0].object.get("text").?.string);
+            try std.testing.expectEqualStrings("m1", p.value.object.get("model").?.string);
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, out, "event: response.output_text.delta\ndata: "));
+            const data_idx = std.mem.indexOf(u8, out, "data: ").?;
+            var p = try std.json.parseFromSlice(std.json.Value, gpa, out[data_idx + 6 ..], .{});
+            defer p.deinit();
+            try std.testing.expectEqualStrings("response.output_text.delta", p.value.object.get("type").?.string);
+        }
+    }
+}
+
+test "applyRequestOptions, sendHttpError, /v1/responses formatting, and CORS request headers" {
+    const gpa = std.testing.allocator;
+    const sampler_mod = @import("sampler.zig");
+
+    // 1. parseHttpHeaders parses Access-Control-Request-Headers cleanly
+    {
+        const raw = "OPTIONS /v1/chat/completions HTTP/1.1\r\nAccess-Control-Request-Headers: Authorization, X-Custom\r\n\r\n";
+        const h = try parseHttpHeaders(raw);
+        try std.testing.expectEqualStrings("Authorization, X-Custom", raw[h.cors_start..h.cors_end]);
+    }
+
+    // 2. sendHttpError returns server_error for 500 and Request Timeout for 408
+    {
+        var w500: Io.Writer.Allocating = .init(gpa);
+        defer w500.deinit();
+        try sendHttpError(&w500.writer, 500, "generation failed");
+        try std.testing.expect(std.mem.indexOf(u8, w500.writer.buffered(), "\"type\":\"server_error\"") != null);
+
+        var w408: Io.Writer.Allocating = .init(gpa);
+        defer w408.deinit();
+        try sendHttpError(&w408.writer, 408, "request timeout");
+        try std.testing.expect(std.mem.indexOf(u8, w408.writer.buffered(), "408 Request Timeout") != null);
+        try std.testing.expect(std.mem.indexOf(u8, w408.writer.buffered(), "\"type\":\"invalid_request_error\"") != null);
+    }
+
+    // 3. applyRequestOptions supports n_predict=-1/0, rejects negative max_tokens, preserves unset stops/validator
+    {
+        var smp = try sampler_mod.Sampler.init(gpa, 16, .{});
+        defer smp.deinit(gpa);
+        const io = std.testing.io;
+        var st: @import("model.zig").State = undefined;
+        const stops = [_][]const u8{"CLI_STOP"};
+        var g: gen_mod.Gen = .{
+            .gpa = gpa,
+            .io = io,
+            .st = &st,
+            .tok = undefined,
+            .smp = &smp,
+            .stop_seqs = &stops,
+            .json_validator = gen_mod.grammar_mod.JsonValidator.initObjectOnly(),
+        };
+        defer g.deinit();
+
+        var stop_buf: [gen_mod.max_stop_seqs][]const u8 = undefined;
+        var w: Io.Writer.Allocating = .init(gpa);
+        defer w.deinit();
+
+        var p_unlim = try std.json.parseFromSlice(std.json.Value, gpa, "{\"n_predict\":-1}", .{});
+        defer p_unlim.deinit();
+        const opts_unlim = (try applyRequestOptions(&w.writer, p_unlim.value.object, &g, &stop_buf)).?;
+        try std.testing.expectEqual(@as(usize, 0), opts_unlim.max_tokens);
+        try std.testing.expectEqual(@as(usize, 1), g.stop_seqs.len);
+        try std.testing.expectEqualStrings("CLI_STOP", g.stop_seqs[0]);
+        try std.testing.expect(g.json_validator != null);
+
+        var p_bad = try std.json.parseFromSlice(std.json.Value, gpa, "{\"max_tokens\":-5}", .{});
+        defer p_bad.deinit();
+        const opts_bad = try applyRequestOptions(&w.writer, p_bad.value.object, &g, &stop_buf);
+        try std.testing.expect(opts_bad == null);
+        try std.testing.expect(std.mem.indexOf(u8, w.writer.buffered(), "400 Bad Request") != null);
+    }
+
+    // 4. /v1/responses body & SSE lifecycle formatting
+    {
+        var bw: Io.Writer.Allocating = .init(gpa);
+        defer bw.deinit();
+        try writeResponsesBody(&bw.writer, 3, 100, "m1", "incomplete", "abc", 4, 5);
+        var p = try std.json.parseFromSlice(std.json.Value, gpa, bw.writer.buffered(), .{});
+        defer p.deinit();
+        try std.testing.expectEqualStrings("resp-zinfer-3", p.value.object.get("id").?.string);
+        try std.testing.expectEqualStrings("incomplete", p.value.object.get("status").?.string);
+        try std.testing.expectEqualStrings("abc", p.value.object.get("output_text").?.string);
+        try std.testing.expectEqualStrings("output_text", p.value.object.get("output").?.array.items[0].object.get("content").?.array.items[0].object.get("type").?.string);
+
+        var sw: Io.Writer.Allocating = .init(gpa);
+        defer sw.deinit();
+        try writeResponsesStartEvents(&sw.writer, 3);
+        try writeResponsesEndEvent(&sw.writer, 3, "incomplete");
+        const sse = sw.writer.buffered();
+        try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.created\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.incomplete\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse, "[DONE]") == null);
+    }
+
+    // 5. Loopback socket timeout via readStreamTimeout returns error.Timeout
+    {
+        const io = std.testing.io;
+        const bind_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+        var srv = try bind_addr.listen(io, .{ .reuse_address = true });
+        defer srv.deinit(io);
+        var client = try srv.socket.address.connect(io, .{ .mode = .stream });
+        defer client.close(io);
+        var accepted = try srv.accept(io);
+        defer accepted.close(io);
+
+        var buf: [64]u8 = undefined;
+        const deadline: Io.Timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromMilliseconds(30), .clock = .awake }) };
+        try std.testing.expectError(error.Timeout, readStreamTimeout(io, accepted, &buf, deadline));
+    }
 }
 
 test "extractTextContent and parseStopSeqs handle strings and arrays" {

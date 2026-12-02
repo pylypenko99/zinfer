@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     };
     const optimize = b.option(std.lang.Optimize, "optimize", "Optimization mode (default fast)") orelse release_mode orelse .fast;
     const test_optimize = b.option(std.lang.Optimize, "test-optimize", "Test optimization mode (default safe)") orelse .safe;
+    const strip = b.option(bool, "strip", "Strip debug symbols");
 
     const exe = b.addExecutable(.{
         .name = "zinfer",
@@ -18,6 +19,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .link_libc = false,
         }),
     });
