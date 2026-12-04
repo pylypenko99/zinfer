@@ -1,0 +1,36 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer GateData       { float gate_data[]; };
+layout(set = 0, binding = 1) readonly buffer UpData { float up_data[]; };
+
+layout(push_constant) uniform Push {
+    uint n;
+    uint is_gelu;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    float g = gate_data[i];
+    float u = up_data[i];
+    float act = 0.0;
+    if (pc.is_gelu != 0u) {
+        if (g <= -10.0) {
+            act = 0.0;
+        } else if (g >= 10.0) {
+            act = g;
+        } else {
+            const float k0 = 1.5957691216057307; // 2 * sqrt(2 / pi)
+            const float k1 = 0.044715;
+            act = g / (1.0 + exp(-k0 * g * (1.0 + k1 * g * g)));
+        }
+    } else {
+        if (g >= -88.0) {
+            act = g / (1.0 + exp(-g));
+        }
+    }
+    gate_data[i] = act * u;
+}

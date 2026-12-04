@@ -18,8 +18,7 @@
    - Швидкість промпту: **89.15 tok/s** (pp128) на 4 потоках CPU.
    - Розмір 4-бітного кешу для Gemma 4 (4096 токенів): **8.5 МБ**.
 4. **Модулярна декомпозиція ядра:**
-   - Виділено незалежні високопродуктивні модулі: `attention.zig` (~1800 рядків), `ffn.zig` (~190 рядків), `rope.zig` (~110 рядків).
-   - Монолітний `model.zig` скорочено з 4 418 до 2 534 рядків із збереженням 100% зворотного API.
+   - Спочатку виділено незалежні обчислювальні модулі (`attention.zig`, `ffn.zig`, `rope.zig`), а згодом кодову базу переведено на 4-шарову архітектуру (`runtime → arch → backend → core`).
 5. **Гібридний BPE-токенізатор з min-heap чергою:**
    - Для слів $\le 16$ символів — $O(N^2)$ fast-path без алокацій у L1 кеші.
    - Для довгих послідовностей ($> 16$ символів) — $O(N \log N)$ min-heap на базі двозв'язного списку.
@@ -31,7 +30,7 @@
 * **Статус:** ✅ Реалізовано
 * **Наукова основа:** *EAGLE-2 (Li et al., 2024)*, *SpecInfer (Chen et al., 2023)*, інформаційна ентропія Шеннона.
 * **Результат:**
-  - Реалізовано в `gen.zig`: обчислення маржі впевненості $\Delta z = z_{(1)} - z_{(2)}$ та регулювання глибини драфту $K \in [1..8]$.
+  - Реалізовано в `src/runtime/gen.zig`: обчислення маржі впевненості $\Delta z = z_{(1)} - z_{(2)}$ та регулювання глибини драфту $K \in [1..8]$.
   - При низькій ентропії драфт розширюється до $K = 5..8$, при невпевненості моделі — стискається до $K = 1..2$.
 
 ---
@@ -52,7 +51,7 @@
 * **Наукова основа:** *Deja Vu: Contextual Sparsity for LLMs (Liu et al., ICML 2023)*, *PowerInfer (Song et al., SOSP 2024)*.
 * **Результат:**
   - Використано асиметрію активаційних функцій GeLU/SwiGLU: глибока зона пригнічення для від'ємних активацій gate-проекції ($x \le -4.0 \implies \text{GeLU}(x) < 10^{-4}$).
-  - Векторизована перевірка активності нейронів у `ffnWorkerFusedX8` (`src/matmul.zig`): для кожного 8-рядкового блоку обчислюється $\text{Max}(v_g)$. Якщо весь блок знаходиться у зоні мертвого пригнічення ($\le -4.0$ для GeLU, $\le -6.0$ для SiLU), обчислення проекції $W_{\text{up}}$ повністю обходиться (`repack.gemm` не викликається, ваги $W_{\text{up}}$ не завантажуються з пам'яті).
+  - Векторизована перевірка активності нейронів у `ffnWorkerFusedX8` (`src/backend/cpu/matmul.zig`): для кожного 8-рядкового блоку обчислюється $\text{Max}(v_g)$. Якщо весь блок знаходиться у зоні мертвого пригнічення ($\le -4.0$ для GeLU, $\le -6.0$ для SiLU), обчислення проекції $W_{\text{up}}$ повністю обходиться (`repack.gemm` не викликається, ваги $W_{\text{up}}$ не завантажуються з пам'яті).
   - Прискорення промпту pp512 з 57.7 tok/s до **64.63 tok/s (+12.0%)** за рахунок значного скорочення зчитування ваг $W_{\text{up}}$.
 
 ---
@@ -101,12 +100,12 @@
 ---
 
 ## Етап 8: Multi-Head Latent Attention (MLA) для DeepSeek-V2 / DeepSeek-V3 / R1
-* **Статус:** ⚠️ Частково: кернели `mlaSplitKv`/`mlaScore` є в `src/attention.zig`, але завантаження моделей з `attn_kv_a_mqa` (DeepSeek-V2/V3/R1) повертає `UnsupportedArchitecture` (`src/loader.zig`), end-to-end інференс не працює.
+* **Статус:** ⚠️ Частково: кернели `mlaSplitKv`/`mlaScore` є в `src/backend/cpu/attention.zig`, декларативний дескриптор `MlaAttentionOf` додано в `src/core/tensor.zig`, а еталон `ScalarRef.mlaAttentionCausal` — у `src/backend/ref/scalar.zig`; завантаження моделей з `attn_kv_a_mqa` (DeepSeek-V2/V3/R1) поки повертає `UnsupportedArchitecture` (`src/arch/loader.zig`), end-to-end інференс у розробці.
 * **Наукова основа:** *DeepSeek-V2 / DeepSeek-V3 Technical Report (DeepSeek-AI, 2024)*.
 * **Результат:**
   - Реалізовано стиснення KV-кешу в латентний вектор низького рангу $c^{KV} \in \mathbb{R}^{d_c}$ ($d_c \ll d$).
   - Розчеплені ключі RoPE: окрема проекція для позиційної компоненти $k^R \in \mathbb{R}^{d_R}$ з обертанням RoPE.
-  - У `src/attention.zig`: функції `mlaSplitKv` та `mlaScore` для прямого розрахунку уваги з $56.8\times$ меншим розміром KV-кешу.
+  - У `src/backend/cpu/attention.zig`: функції `mlaSplitKv` та `mlaScore` для прямого розрахунку уваги з $56.8\times$ меншим розміром KV-кешу.
 
 ---
 
@@ -114,16 +113,25 @@
 * **Статус:** ✅ Реалізовано
 * **Наукова основа:** Автомати скінченних станів (FSM), відсікання недозволених переходів на рівні логітів перед Softmax.
 * **Результат:**
-  - Реалізовано `src/grammar.zig`: zero-allocation `JsonValidator` автомат для валідації об'єктів, масивів, рядків, чисел, булевих та null значень.
-  - Накладання маски $-\infty$ на логіти невалідних токенів у `src/gen.zig` та `src/sampler.zig`.
-  - Підтримка CLI прапорця `--json` та параметра `response_format: {"type": "json_object"}` в HTTP сервері OpenAI API (`src/server.zig`).
+  - Реалізовано `src/runtime/grammar.zig`: zero-allocation `JsonValidator` автомат для валідації об'єктів, масивів, рядків, чисел, булевих та null значень.
+  - Накладання маски $-\infty$ на логіти невалідних токенів у `src/runtime/gen.zig` та `src/runtime/sampler.zig`.
+  - Підтримка CLI прапорця `--json` та параметра `response_format: {"type": "json_object"}` в HTTP сервері OpenAI API (`src/runtime/server.zig`).
 
 ---
 
 ## Етап 10: Автоматизація бінарних релізів (GitHub Actions Release Workflow)
 * **Статус:** ✅ Реалізовано
 * **Результат:**
-  - Створено `.github/workflows/release.yml` для автоматичної компіляції оптимізованих бінарників (`x86_64-v3` AVX2, `x86_64-v4` AVX-512, native), підрахунку SHA-256 та публікації релізів при пуші тегів `v*`.
+  - Створено `.github/workflows/release.yml` для автоматичної компіляції оптимізованих бінарників (`x86_64-v3` AVX2, `x86_64-v4` AVX-512, baseline, та опціональних Vulkan AVX2 збірок для Linux і Windows), підрахунку SHA-256 та публікації релізів при пуші тегів `v*`.
+
+---
+
+## Етап 11: 4-шарова модульна архітектура, диференціальна верифікація та Vulkan 1.1 GPU бекенд
+* **Статус:** ✅ Реалізовано
+* **Результат:**
+  - **4-шарова структура (`runtime → arch → backend → core`):** розв'язано циклічні залежності, винесено декларативні можливості архітектур у `src/core/config.zig`, backend-незалежні дескриптори тензорів у `src/core/tensor.zig` та comptime-контракт `assertBackend` у `src/backend/iface.zig`.
+  - **Скалярний оракул та трасування:** додано `ScalarRef` (`src/backend/ref/scalar.zig`) для диференціальних юніт-тестів і zero-overhead трейсер `src/core/trace.zig` (`-Dtrace=true`, `--trace-layer`).
+  - **Опціональний Vulkan 1.1 compute-бекенд (`-Dvulkan=true`, `--gpu-layers` / `-ngl N`):** pure-Zig ABI Vulkan 1.1 з динамічним завантаженням `libvulkan.so.1`/`vulkan-1.dll`, 13 прекомпільованих SPIR-V шейдерів без залежності від Vulkan SDK при збірці, та гібридний планувальник `src/backend/plan.zig` з атомарним fallback `shared_kv_layers` на CPU (типова CPU-збірка зберігає `link_libc = false`).
 
 ---
 

@@ -11,7 +11,7 @@
 const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
-const platform = @import("platform.zig");
+const platform = @import("../core/platform.zig");
 const gen_mod = @import("gen.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const chat_mod = @import("chat.zig");
@@ -1206,7 +1206,7 @@ test "applyRequestOptions, sendHttpError, /v1/responses formatting, and CORS req
         var smp = try sampler_mod.Sampler.init(gpa, 16, .{});
         defer smp.deinit(gpa);
         const io = std.testing.io;
-        var st: @import("model.zig").State = undefined;
+        var st: @import("../arch/model.zig").State = undefined;
         const stops = [_][]const u8{"CLI_STOP"};
         var g: gen_mod.Gen = .{
             .gpa = gpa,
@@ -1360,9 +1360,9 @@ test "appendChatMessages validates message shapes and handleConnection handles H
             .specials = &.{},
             .eog = &.{},
         };
-        var model: @import("model.zig").Model = undefined;
+        var model: @import("../arch/model.zig").Model = undefined;
         model.cfg.ctx_train = 512;
-        var st: @import("model.zig").State = undefined;
+        var st: @import("../arch/model.zig").State = undefined;
         st.model = &model;
         st.ctx = 256;
         var g: gen_mod.Gen = .{ .gpa = gpa, .io = io, .st = &st, .tok = &tok, .smp = &smp };

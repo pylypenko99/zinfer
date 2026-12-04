@@ -3,7 +3,7 @@
 //!  - "llama": SentencePiece BPE with scores and byte fallback (Llama 2, Mistral, TinyLlama)
 //! Special (control / user-defined) tokens in the input text are matched verbatim.
 const std = @import("std");
-const gguf = @import("gguf.zig");
+const gguf = @import("../core/gguf.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Kind = enum { bpe, spm };

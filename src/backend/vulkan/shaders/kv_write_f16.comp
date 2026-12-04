@@ -1,0 +1,40 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InK { float k_in[]; };
+layout(set = 0, binding = 1) readonly buffer InV { float v_in[]; };
+layout(set = 0, binding = 2) buffer KCache      { uint k_cache[]; };
+layout(set = 0, binding = 3) buffer VCache      { uint v_cache[]; };
+
+layout(push_constant) uniform Push {
+    uint nt;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos0;
+    uint slot_max_pos;
+    uint is_swa;
+    uint k_slot_u32_off;
+    uint v_slot_u32_off;
+} pc;
+
+void main() {
+    uint hd2 = pc.head_dim >> 1u;
+    uint gid = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    uint total = pc.n_kv_heads * hd2;
+    if (t >= pc.nt || gid >= total) return;
+
+    uint kh = gid / hd2;
+    uint dp = gid % hd2;
+    uint p = pc.pos0 + t;
+    if (pc.is_swa != 0u) p = p % pc.slot_max_pos;
+
+    uint in_idx = (t * pc.n_kv_heads + kh) * pc.head_dim + dp * 2u;
+    uint k_packed = packHalf2x16(vec2(k_in[in_idx], k_in[in_idx + 1u]));
+    uint v_packed = packHalf2x16(vec2(v_in[in_idx], v_in[in_idx + 1u]));
+
+    uint cache_off = (kh * pc.slot_max_pos + p) * hd2 + dp;
+    k_cache[pc.k_slot_u32_off + cache_off] = k_packed;
+    v_cache[pc.v_slot_u32_off + cache_off] = v_packed;
+}

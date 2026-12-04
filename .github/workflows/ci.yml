@@ -43,6 +43,12 @@ jobs:
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dstrip=true
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
 
+      - name: Build zinfer (fast, Vulkan Linux)
+        run: zig build -Doptimize=fast -Dvulkan=true -Dstrip=true
+
+      - name: Cross-compile for Windows (x86_64-windows AVX2 Vulkan)
+        run: zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
+
       - name: Run Test Suite
         run: |
           zig build test

@@ -30,7 +30,10 @@ pub const Config = struct {
     rope_base_swa: f32 = 10000,
     rope_scale_swa: f32 = 1,
     key_length_swa: usize = 0,
+    head_dim_swa: usize = 0,
     n_rot_swa: usize = 0,
+    rope_freq_dim: usize = 0,
+    rope_freq_dim_swa: usize = 0,
     final_logit_softcapping: f32 = 0,
     n_embd_per_layer: usize = 0,
     shared_kv_layers: usize = 0,
@@ -40,6 +43,11 @@ pub const Config = struct {
     embd_scale: f32 = 1,
     /// Scale of the attention logits q.k.
     attn_scale: f32 = 1,
+    attn_scale_override: ?f32 = null,
+    /// Apply weightless RMSNorm to V heads before writing KV cache (Gemma 4).
+    v_norm: bool = false,
+    /// Name of final RMSNorm weight tensor before lm_head.
+    out_norm_name: []const u8 = "output_norm.weight",
     /// GELU-gated FFN (Gemma) instead of SiLU.
     gelu: bool = false,
     /// MoE (Mixture of Experts) configuration (0 = dense model).
@@ -50,6 +58,22 @@ pub const Config = struct {
     expert_shared_feed_forward_length: usize = 0,
     expert_weights_scale: f32 = 1.0,
     norm_topk_prob: bool = true,
+
+    pub inline fn effectiveNRotSwa(c: *const Config) usize {
+        return if (c.n_rot_swa > 0) c.n_rot_swa else c.n_rot;
+    }
+
+    pub inline fn effectiveHeadDimSwa(c: *const Config) usize {
+        return if (c.head_dim_swa > 0) c.head_dim_swa else c.head_dim;
+    }
+
+    pub inline fn effectiveRopeFreqDim(c: *const Config) usize {
+        return if (c.rope_freq_dim > 0) c.rope_freq_dim else c.n_rot;
+    }
+
+    pub inline fn effectiveRopeFreqDimSwa(c: *const Config) usize {
+        return if (c.rope_freq_dim_swa > 0) c.rope_freq_dim_swa else c.effectiveNRotSwa();
+    }
 };
 
 pub const LoadOptions = struct {
@@ -57,6 +81,8 @@ pub const LoadOptions = struct {
     repack: bool = true,
     /// Fast two-stage coarse-to-fine output projection on lm_head.
     prune_vocab: bool = true,
+    /// Number of transformer layers to offload to Vulkan GPU (0 = CPU only).
+    gpu_layers: usize = 0,
 };
 
 pub const ParsedConfig = struct {
@@ -136,7 +162,7 @@ pub fn parse(file: *const gguf.File) !ParsedConfig {
     _ = std.math.mul(usize, n_kv_heads, key_length_swa) catch return error.InvalidConfig;
 
     const n_rot = try castUint(file.getUint(key(arch_s, &kb, "rope.dimension_count")) orelse head_dim);
-    const n_rot_swa = try castUint(file.getUint(key(arch_s, &kb, "rope.dimension_count_swa")) orelse key_length_swa);
+    const raw_n_rot_swa = try castUint(file.getUint(key(arch_s, &kb, "rope.dimension_count_swa")) orelse key_length_swa);
     var rope_scale: f32 = 1;
     if (file.getString(key(arch_s, &kb, "rope.scaling.type"))) |t| {
         if (std.mem.eql(u8, t, "linear")) {
@@ -173,7 +199,8 @@ pub fn parse(file: *const gguf.File) !ParsedConfig {
         if (kv == 0 and conv_kernel < 2) return error.InvalidConfig;
         if (kv != 0 and n_heads % kv != 0) return error.InvalidConfig;
     }
-    if (n_rot == 0 or n_rot > head_dim or n_rot % 2 != 0 or n_rot_swa == 0 or n_rot_swa > key_length_swa or n_rot_swa % 2 != 0) return error.InvalidConfig;
+    if (n_rot == 0 or n_rot > head_dim or n_rot % 2 != 0 or raw_n_rot_swa == 0 or raw_n_rot_swa > key_length_swa or raw_n_rot_swa % 2 != 0) return error.InvalidConfig;
+    const eff_n_rot_swa = if (arch == .gemma4) raw_n_rot_swa else n_rot;
 
     const eps: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "attention.layer_norm_rms_epsilon")) orelse 1e-5);
     const rope_base: f32 = @floatCast(file.getFloat(key(arch_s, &kb, "rope.freq_base")) orelse 10000);
@@ -213,13 +240,19 @@ pub fn parse(file: *const gguf.File) !ParsedConfig {
         .rope_base_swa = rope_base_swa,
         .rope_scale_swa = if (arch == .lfm2) rope_scale else 1,
         .key_length_swa = key_length_swa,
-        .n_rot_swa = n_rot_swa,
+        .head_dim_swa = if (arch == .gemma4) key_length_swa else head_dim,
+        .n_rot_swa = eff_n_rot_swa,
+        .rope_freq_dim = if (arch == .gemma4) head_dim else n_rot,
+        .rope_freq_dim_swa = if (arch == .gemma4) key_length_swa else eff_n_rot_swa,
         .final_logit_softcapping = final_logit_softcapping,
         .n_embd_per_layer = try castUint(file.getUint(key(arch_s, &kb, "embedding_length_per_layer_input")) orelse 0),
         .shared_kv_layers = shared_kv_layers,
         .conv_kernel = conv_kernel,
         .embd_scale = if (arch == .gemma3 or arch == .gemma4) @sqrt(@as(f32, @floatFromInt(dim))) else 1,
         .attn_scale = attn_scale,
+        .attn_scale_override = if (arch == .gemma4) @as(f32, 1.0) else if (arch == .gemma3) attn_scale else null,
+        .v_norm = (arch == .gemma4),
+        .out_norm_name = if (arch == .lfm2) "token_embd_norm.weight" else "output_norm.weight",
         .gelu = (arch == .gemma3 or arch == .gemma4),
         .n_experts = n_experts,
         .n_experts_used = n_experts_used,
@@ -309,6 +342,13 @@ test "Config defaults, LoadOptions, and key formatting" {
     try std.testing.expectEqual(@as(f32, 1.0), cfg.embd_scale);
     try std.testing.expectEqual(@as(f32, 1.0), cfg.expert_weights_scale);
     try std.testing.expect(!cfg.gelu);
+    try std.testing.expect(!cfg.v_norm);
+    try std.testing.expectEqual(@as(?f32, null), cfg.attn_scale_override);
+    try std.testing.expectEqualStrings("output_norm.weight", cfg.out_norm_name);
+    try std.testing.expectEqual(@as(usize, 128), cfg.effectiveNRotSwa());
+    try std.testing.expectEqual(@as(usize, 128), cfg.effectiveHeadDimSwa());
+    try std.testing.expectEqual(@as(usize, 128), cfg.effectiveRopeFreqDim());
+    try std.testing.expectEqual(@as(usize, 128), cfg.effectiveRopeFreqDimSwa());
 
     const opts: LoadOptions = .{};
     try std.testing.expect(opts.repack);
@@ -363,4 +403,85 @@ test "Config.parse rejects invalid rope_base, eps, and n_experts_used" {
     defer f.deinitTables(gpa);
     try f.parse(gpa);
     try std.testing.expectError(error.InvalidConfig, parse(&f));
+}
+
+test "Config.parse populates declarative Gemma4 and LFM2 fields" {
+    const gpa = std.testing.allocator;
+    const writeKvStr = struct {
+        fn f(w: *std.Io.Writer, k: []const u8, v: []const u8) !void {
+            try w.writeInt(u64, k.len, .little);
+            try w.writeAll(k);
+            try w.writeInt(u32, @backingInt(gguf.ValueType.string), .little);
+            try w.writeInt(u64, v.len, .little);
+            try w.writeAll(v);
+        }
+    }.f;
+    const writeKvU32 = struct {
+        fn f(w: *std.Io.Writer, k: []const u8, v: u32) !void {
+            try w.writeInt(u64, k.len, .little);
+            try w.writeAll(k);
+            try w.writeInt(u32, @backingInt(gguf.ValueType.u32), .little);
+            try w.writeInt(u32, v, .little);
+        }
+    }.f;
+
+    // Gemma 4 declarative config
+    {
+        var buf: [1024]u8 align(std.heap.page_size_min) = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 0, .little);
+        try w.writeInt(u64, 10, .little);
+        try writeKvStr(&w, "general.architecture", "gemma4");
+        try writeKvU32(&w, "gemma4.embedding_length", 128);
+        try writeKvU32(&w, "gemma4.block_count", 2);
+        try writeKvU32(&w, "gemma4.attention.head_count", 4);
+        try writeKvU32(&w, "gemma4.attention.head_count_kv", 2);
+        try writeKvU32(&w, "gemma4.feed_forward_length", 256);
+        try writeKvU32(&w, "gemma4.attention.key_length", 64);
+        try writeKvU32(&w, "gemma4.attention.key_length_swa", 32);
+        try writeKvU32(&w, "gemma4.rope.dimension_count", 32);
+        try writeKvU32(&w, "gemma4.rope.dimension_count_swa", 16);
+        const pad = std.mem.alignForward(usize, w.end, 32) - w.end;
+        try w.splatByteAll(0, pad);
+
+        var f: gguf.File = .{ .map = buf[0..w.end] };
+        defer f.deinitTables(gpa);
+        try f.parse(gpa);
+        const parsed = try parse(&f);
+        try std.testing.expect(parsed.cfg.v_norm);
+        try std.testing.expectEqual(@as(?f32, 1.0), parsed.cfg.attn_scale_override);
+        try std.testing.expectEqualStrings("output_norm.weight", parsed.cfg.out_norm_name);
+        try std.testing.expectEqual(@as(usize, 32), parsed.cfg.effectiveHeadDimSwa());
+        try std.testing.expectEqual(@as(usize, 16), parsed.cfg.effectiveNRotSwa());
+        try std.testing.expectEqual(@as(usize, 64), parsed.cfg.effectiveRopeFreqDim());
+        try std.testing.expectEqual(@as(usize, 32), parsed.cfg.effectiveRopeFreqDimSwa());
+    }
+
+    // LFM2 declarative config
+    {
+        var buf: [512]u8 align(std.heap.page_size_min) = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeAll("GGUF");
+        try w.writeInt(u32, 3, .little);
+        try w.writeInt(u64, 0, .little);
+        try w.writeInt(u64, 6, .little);
+        try writeKvStr(&w, "general.architecture", "lfm2");
+        try writeKvU32(&w, "lfm2.embedding_length", 64);
+        try writeKvU32(&w, "lfm2.block_count", 1);
+        try writeKvU32(&w, "lfm2.attention.head_count", 4);
+        try writeKvU32(&w, "lfm2.attention.head_count_kv", 2);
+        try writeKvU32(&w, "lfm2.feed_forward_length", 128);
+        const pad = std.mem.alignForward(usize, w.end, 32) - w.end;
+        try w.splatByteAll(0, pad);
+
+        var f: gguf.File = .{ .map = buf[0..w.end] };
+        defer f.deinitTables(gpa);
+        try f.parse(gpa);
+        const parsed = try parse(&f);
+        try std.testing.expect(!parsed.cfg.v_norm);
+        try std.testing.expectEqual(@as(?f32, null), parsed.cfg.attn_scale_override);
+        try std.testing.expectEqualStrings("token_embd_norm.weight", parsed.cfg.out_norm_name);
+    }
 }

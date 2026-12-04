@@ -6,7 +6,7 @@
 //! AVX2 (LLVM can still fold loads and schedule them), portable vectors elsewhere.
 const std = @import("std");
 const builtin = @import("builtin");
-const GgmlType = @import("gguf.zig").GgmlType;
+const GgmlType = @import("../../core/gguf.zig").GgmlType;
 
 pub const has_avx2 = builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
 pub const has_avx2_llvm = has_avx2 and builtin.zig_backend == .stage2_llvm;

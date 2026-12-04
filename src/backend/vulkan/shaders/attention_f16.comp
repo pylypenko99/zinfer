@@ -1,0 +1,125 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InQ    { float q_in[]; };
+layout(set = 0, binding = 1) readonly buffer KCache { uint k_cache[]; };
+layout(set = 0, binding = 2) readonly buffer VCache { uint v_cache[]; };
+layout(set = 0, binding = 3) buffer OutAtt          { float out_att[]; };
+
+layout(push_constant) uniform Push {
+    uint nt;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos0;
+    uint window;
+    uint slot_max_pos;
+    uint is_swa;
+    uint k_slot_u32_off;
+    uint v_slot_u32_off;
+    float attn_scale;
+} pc;
+
+shared float sdata[64];
+shared float s_alpha;
+shared float s_w;
+shared float m_shared;
+shared float l_shared;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads || t >= pc.nt) return;
+
+    uint g = pc.n_heads / pc.n_kv_heads;
+    uint kh = h / g;
+    uint hd2 = pc.head_dim >> 1u;
+    uint q_dim = pc.n_heads * pc.head_dim;
+    uint q_base = t * q_dim + h * pc.head_dim;
+
+    // Cache Q up to 512 elements (4 vec2 pairs per thread across 64 threads)
+    vec2 q_reg[4];
+    vec2 acc[4];
+    for (uint k = 0u; k < 4u; ++k) {
+        acc[k] = vec2(0.0);
+        uint dp = tid + k * 64u;
+        if (dp < hd2) {
+            q_reg[k] = vec2(q_in[q_base + dp * 2u], q_in[q_base + dp * 2u + 1u]);
+        } else {
+            q_reg[k] = vec2(0.0);
+        }
+    }
+
+    uint q_pos = pc.pos0 + t;
+    uint k_end = q_pos + 1u;
+    uint k_start = (pc.window > 0u && k_end > pc.window) ? (k_end - pc.window) : 0u;
+    uint kh_base = kh * pc.slot_max_pos * hd2;
+
+    if (tid == 0u) {
+        m_shared = 0.0;
+        l_shared = 0.0;
+    }
+    barrier();
+
+    for (uint p = k_start; p < k_end; ++p) {
+        uint pr = (pc.is_swa != 0u) ? (p % pc.slot_max_pos) : p;
+        uint k_row = pc.k_slot_u32_off + kh_base + pr * hd2;
+        uint v_row = pc.v_slot_u32_off + kh_base + pr * hd2;
+
+        float dot_p = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint dp = tid + k * 64u;
+            if (dp < hd2) {
+                vec2 kv = unpackHalf2x16(k_cache[k_row + dp]);
+                dot_p += dot(q_reg[k], kv);
+            }
+        }
+        sdata[tid] = dot_p;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) sdata[tid] += sdata[tid + s];
+            barrier();
+        }
+
+        if (tid == 0u) {
+            float sc = sdata[0] * pc.attn_scale;
+            if (p == k_start) {
+                s_alpha = 0.0;
+                s_w = 1.0;
+                m_shared = sc;
+                l_shared = 1.0;
+            } else {
+                float new_m = max(m_shared, sc);
+                float alpha = exp(m_shared - new_m);
+                float w = exp(sc - new_m);
+                m_shared = new_m;
+                l_shared = l_shared * alpha + w;
+                s_alpha = alpha;
+                s_w = w;
+            }
+        }
+        barrier();
+
+        float alpha = s_alpha;
+        float w = s_w;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint dp = tid + k * 64u;
+            if (dp < hd2) {
+                vec2 vv = unpackHalf2x16(v_cache[v_row + dp]);
+                acc[k] = acc[k] * alpha + w * vv;
+            }
+        }
+    }
+
+    float inv_l = (l_shared > 0.0) ? (1.0 / l_shared) : 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint dp = tid + k * 64u;
+        if (dp < hd2) {
+            vec2 o = acc[k] * inv_l;
+            out_att[q_base + dp * 2u] = o.x;
+            out_att[q_base + dp * 2u + 1u] = o.y;
+        }
+    }
+}

@@ -1,7 +1,8 @@
 //! Tensor layouts, activation buffers, parallel matmul/FFN dispatch, and RMSNorm kernels.
 
 const std = @import("std");
-const gguf = @import("gguf.zig");
+const gguf = @import("../../core/gguf.zig");
+const tensor_mod = @import("../../core/tensor.zig");
 const quant = @import("quant.zig");
 const repack = @import("repack.zig");
 const ffn = @import("ffn.zig");
@@ -13,6 +14,7 @@ const Allocator = std.mem.Allocator;
 
 pub const V8f = @Vector(8, f32);
 pub const V8i32 = @Vector(8, i32);
+pub const RawTensor = tensor_mod.RawTensor;
 
 pub const Tensor = struct {
     typ: GgmlType,
@@ -23,6 +25,28 @@ pub const Tensor = struct {
     row_bytes: usize,
     /// Repacked into 8-row interleaved groups (repack.zig).
     x8: bool = false,
+
+    pub inline fn fromRaw(raw: RawTensor) Tensor {
+        return .{
+            .typ = raw.typ,
+            .data = raw.data,
+            .rows = raw.rows,
+            .cols = raw.cols,
+            .row_bytes = raw.row_bytes,
+            .x8 = false,
+        };
+    }
+
+    pub inline fn asRaw(t: *const Tensor) ?RawTensor {
+        if (t.x8) return null;
+        return .{
+            .typ = t.typ,
+            .data = t.data,
+            .rows = t.rows,
+            .cols = t.cols,
+            .row_bytes = t.row_bytes,
+        };
+    }
 
     pub inline fn row(t: *const Tensor, r: usize) [*]const u8 {
         return t.data + r * t.row_bytes;

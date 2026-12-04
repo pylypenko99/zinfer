@@ -1,7 +1,8 @@
 //! Mixture-of-Experts (MoE) types, CSR bucketing, and batched expert execution.
 
 const std = @import("std");
-const config_mod = @import("config.zig");
+const config_mod = @import("../../core/config.zig");
+const tensor_mod = @import("../../core/tensor.zig");
 const quant = @import("quant.zig");
 const ffn = @import("ffn.zig");
 const pool_mod = @import("pool.zig");
@@ -13,29 +14,10 @@ const Act = matmul_mod.Act;
 const V8f = matmul_mod.V8f;
 const max_active_experts = config_mod.max_active_experts;
 
-pub const DenseFfn = struct {
-    w_gate: Tensor,
-    w_up: Tensor,
-    w_down: Tensor,
-};
-
-pub const Expert = struct {
-    w_gate: Tensor,
-    w_up: Tensor,
-    w_down: Tensor,
-};
-
-pub const MoEFfn = struct {
-    router: Tensor,
-    experts: []Expert,
-    shared: ?DenseFfn = null,
-    shared_gate: ?[]const f32 = null,
-};
-
-pub const Ffn = union(enum) {
-    dense: DenseFfn,
-    moe: MoEFfn,
-};
+pub const DenseFfn = tensor_mod.DenseFfnOf(Tensor);
+pub const Expert = tensor_mod.ExpertOf(Tensor);
+pub const MoEFfn = tensor_mod.MoEFfnOf(Tensor);
+pub const Ffn = tensor_mod.FfnOf(Tensor);
 
 pub const MoEScratch = struct {
     pool: *Pool,

@@ -1,0 +1,43 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InX  { float x_data[]; };
+layout(set = 0, binding = 1) readonly buffer InW  { float w_data[]; };
+layout(set = 0, binding = 2) buffer OutY          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint n_vecs;
+    uint dim;
+    uint has_weight;
+    uint unused;
+    float eps;
+} pc;
+
+shared float sdata[64];
+
+void main() {
+    uint v = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (v >= pc.n_vecs) return;
+
+    uint base = v * pc.dim;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 64u) {
+        float val = x_data[base + i];
+        ss += val * val;
+    }
+    sdata[tid] = ss;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+
+    float inv = inversesqrt(sdata[0] / float(pc.dim) + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 64u) {
+        float val = x_data[base + i] * inv;
+        if (pc.has_weight != 0u) val *= w_data[i];
+        out_data[base + i] = val;
+    }
+}

@@ -1,0 +1,216 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint w_data[]; };
+layout(set = 0, binding = 1) readonly buffer InputX  { float x_data[]; };
+layout(set = 0, binding = 2) buffer OutputY          { float out_data[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint row_bytes;
+    uint nt;
+    uint out_stride;
+    uint accumulate;
+    uint w_byte_offset;
+} pc;
+
+shared float sdata[64];
+
+uint loadU32(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    uint lo = w_data[wi];
+    if (sh == 0u) return lo;
+    uint hi = w_data[wi + 1u];
+    return (lo >> sh) | (hi << (32u - sh));
+}
+
+uint loadU8(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    return (w_data[wi] >> sh) & 0xffu;
+}
+
+int loadI8(uint byte_off) {
+    uint u = loadU8(byte_off);
+    return (u >= 128u) ? int(u) - 256 : int(u);
+}
+
+uint loadU16(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    uint lo = w_data[wi];
+    if (sh <= 16u) return (lo >> sh) & 0xffffu;
+    uint hi = w_data[wi + 1u];
+    return ((lo >> 24u) | (hi << 8u)) & 0xffffu;
+}
+
+float loadF16(uint byte_off) {
+    return unpackHalf2x16(loadU16(byte_off)).x;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (r >= pc.rows || t >= pc.nt) return;
+
+    uint row_base = pc.w_byte_offset + r * pc.row_bytes;
+    uint x_base = t * pc.cols;
+    float sum = 0.0;
+
+#if QUANT_TYPE == 0
+    // f32
+    for (uint i = tid; i < pc.cols; i += 64u) {
+        float w = uintBitsToFloat(loadU32(row_base + i * 4u));
+        sum += w * x_data[x_base + i];
+    }
+#elif QUANT_TYPE == 1
+    // f16
+    for (uint i = tid; i < pc.cols; i += 64u) {
+        float w = loadF16(row_base + i * 2u);
+        sum += w * x_data[x_base + i];
+    }
+#elif QUANT_TYPE == 2
+    // q8_0: 32 elems, 34 bytes/block (2B f16 d, 32B i8 qs)
+    uint nb = pc.cols / 32u;
+    for (uint b = tid; b < nb; b += 64u) {
+        uint bo = row_base + b * 34u;
+        float d = loadF16(bo);
+        uint xb = x_base + b * 32u;
+        float bsum = 0.0;
+        for (uint l = 0u; l < 32u; ++l) {
+            bsum += float(loadI8(bo + 2u + l)) * x_data[xb + l];
+        }
+        sum += d * bsum;
+    }
+#elif QUANT_TYPE == 3
+    // q4_0: 32 elems, 18 bytes/block (2B f16 d, 16B u8 qs)
+    uint nb = pc.cols / 32u;
+    for (uint b = tid; b < nb; b += 64u) {
+        uint bo = row_base + b * 18u;
+        float d = loadF16(bo);
+        uint xb = x_base + b * 32u;
+        float bsum = 0.0;
+        for (uint l = 0u; l < 16u; ++l) {
+            uint q = loadU8(bo + 2u + l);
+            int lo = int(q & 0xfu) - 8;
+            int hi = int(q >> 4u) - 8;
+            bsum += float(lo) * x_data[xb + l] + float(hi) * x_data[xb + 16u + l];
+        }
+        sum += d * bsum;
+    }
+#elif QUANT_TYPE == 4
+    // q5_0: 32 elems, 22 bytes/block (2B f16 d, 4B u32 qh, 16B u8 qs)
+    uint nb = pc.cols / 32u;
+    for (uint b = tid; b < nb; b += 64u) {
+        uint bo = row_base + b * 22u;
+        float d = loadF16(bo);
+        uint qh = loadU32(bo + 2u);
+        uint xb = x_base + b * 32u;
+        float bsum = 0.0;
+        for (uint l = 0u; l < 16u; ++l) {
+            uint q = loadU8(bo + 6u + l);
+            uint lo_u = (q & 0xfu) | (((qh >> l) & 1u) << 4u);
+            uint hi_u = (q >> 4u) | (((qh >> (l + 16u)) & 1u) << 4u);
+            int lo = int(lo_u) - 16;
+            int hi = int(hi_u) - 16;
+            bsum += float(lo) * x_data[xb + l] + float(hi) * x_data[xb + 16u + l];
+        }
+        sum += d * bsum;
+    }
+#elif QUANT_TYPE == 5
+    // q4_k: 256 elems, 144 bytes/block (2B d, 2B dmin, 12B scales, 128B qs)
+    uint nb = pc.cols / 256u;
+    for (uint b = tid; b < nb; b += 64u) {
+        uint bo = row_base + b * 144u;
+        float d = loadF16(bo);
+        float dmin = loadF16(bo + 2u);
+        uint u0 = loadU32(bo + 4u);
+        uint u1 = loadU32(bo + 8u);
+        uint u2 = loadU32(bo + 12u);
+        const uint kmask1 = 0x3f3f3f3fu;
+        const uint kmask2 = 0x0f0f0f0fu;
+        const uint kmask3 = 0x03030303u;
+        uint sm3 = ((u2 >> 4u) & kmask2) | (((u1 >> 6u) & kmask3) << 4u);
+        uint sm2 = u1 & kmask1;
+        uint sm1 = (u2 & kmask2) | (((u0 >> 6u) & kmask3) << 4u);
+        uint sm0 = u0 & kmask1;
+
+        uint xb = x_base + b * 256u;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint sc_pair = ((j < 2u) ? sm0 : sm1) >> ((j & 1u) * 16u);
+            uint mn_pair = ((j < 2u) ? sm2 : sm3) >> ((j & 1u) * 16u);
+            float d1 = d * float(sc_pair & 0xffu);
+            float m1 = dmin * float(mn_pair & 0xffu);
+            float d2 = d * float((sc_pair >> 8u) & 0xffu);
+            float m2 = dmin * float((mn_pair >> 8u) & 0xffu);
+            uint qs_base = bo + 16u + j * 32u;
+            uint x_j = xb + j * 64u;
+            float s1 = 0.0;
+            float s2 = 0.0;
+            float xsum1 = 0.0;
+            float xsum2 = 0.0;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint q = loadU8(qs_base + l);
+                float x1 = x_data[x_j + l];
+                float x2 = x_data[x_j + 32u + l];
+                s1 += float(q & 0xfu) * x1;
+                s2 += float(q >> 4u) * x2;
+                xsum1 += x1;
+                xsum2 += x2;
+            }
+            sum += d1 * s1 - m1 * xsum1 + d2 * s2 - m2 * xsum2;
+        }
+    }
+#elif QUANT_TYPE == 6
+    // q6_k: 256 elems, 210 bytes/block (128B ql, 64B qh, 16B i8 scales, 2B f16 d)
+    uint nb = pc.cols / 256u;
+    for (uint b = tid; b < nb; b += 64u) {
+        uint bo = row_base + b * 210u;
+        float d = loadF16(bo + 208u);
+        uint xb = x_base + b * 256u;
+        float bsum = 0.0;
+        for (uint h = 0u; h < 2u; ++h) {
+            uint ql_base = bo + h * 64u;
+            uint qh_base = bo + 128u + h * 32u;
+            uint sc_base = bo + 192u + h * 8u;
+            uint x_h = xb + h * 128u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint is = l >> 4u;
+                uint ql0 = loadU8(ql_base + l);
+                uint ql1 = loadU8(ql_base + l + 32u);
+                uint qh = loadU8(qh_base + l);
+                int q1 = int((ql0 & 0xfu) | ((qh & 3u) << 4u)) - 32;
+                int q2 = int((ql1 & 0xfu) | (((qh >> 2u) & 3u) << 4u)) - 32;
+                int q3 = int((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32;
+                int q4 = int((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32;
+                int sc0 = loadI8(sc_base + is);
+                int sc2 = loadI8(sc_base + is + 2u);
+                int sc4 = loadI8(sc_base + is + 4u);
+                int sc6 = loadI8(sc_base + is + 6u);
+                bsum += float(sc0 * q1) * x_data[x_h + l]
+                      + float(sc2 * q2) * x_data[x_h + l + 32u]
+                      + float(sc4 * q3) * x_data[x_h + l + 64u]
+                      + float(sc6 * q4) * x_data[x_h + l + 96u];
+            }
+        }
+        sum += d * bsum;
+    }
+#endif
+
+    sdata[tid] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint out_idx = t * pc.out_stride + r;
+        float res = sdata[0];
+        out_data[out_idx] = (pc.accumulate != 0u) ? (out_data[out_idx] + res) : res;
+    }
+}

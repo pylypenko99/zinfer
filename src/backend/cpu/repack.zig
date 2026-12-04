@@ -14,7 +14,7 @@ const quant = @import("quant.zig");
 comptime {
     if (builtin.cpu.arch.endian() != .little) @compileError("repack requires little-endian target");
 }
-const GgmlType = @import("gguf.zig").GgmlType;
+const GgmlType = @import("../../core/gguf.zig").GgmlType;
 const Q8K = quant.Q8K;
 const Q8B = quant.Q8B;
 const V32u8 = quant.V32u8;

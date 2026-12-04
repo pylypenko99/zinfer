@@ -1,0 +1,28 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DstBuf       { float dst[]; };
+layout(set = 0, binding = 1) readonly buffer SrcBuf { float src[]; };
+
+layout(push_constant) uniform Push {
+    uint nt;
+    uint dim;
+    uint mode;       // 0: dst += src (same shape), 1: dst += src[i] (bias), 2: dst *= scale
+    uint scale_bits; // f32 bits when mode == 2
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    if (t >= pc.nt || i >= pc.dim) return;
+
+    uint idx = t * pc.dim + i;
+    if (pc.mode == 0u) {
+        dst[idx] += src[idx];
+    } else if (pc.mode == 1u) {
+        dst[idx] += src[i];
+    } else {
+        dst[idx] *= uintBitsToFloat(pc.scale_bits);
+    }
+}

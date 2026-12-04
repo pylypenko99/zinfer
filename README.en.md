@@ -9,9 +9,10 @@
 [![CI](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pylypenko99/zinfer?logo=github&color=blue)](https://github.com/pylypenko99/zinfer/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#architecture)
+[![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#architecture--codebase)
+[![Vulkan](https://img.shields.io/badge/Vulkan-1.1%20(optional)-red?logo=vulkan&logoColor=white)](#quickstart)
 [![Speedup](https://img.shields.io/badge/vs%20llama.cpp-+20%E2%80%9350%25-success)](#performance--benchmarks)
-[![Tests](https://img.shields.io/badge/Tests-67%2F67%20passing-brightgreen)](#testing)
+[![Tests](https://img.shields.io/badge/Tests-95%2F95%20passing-brightgreen)](#testing)
 
 [**English**](README.en.md) · [**Українська**](README.md) · [**Scientific Roadmap**](ROADMAP.md)
 
@@ -49,7 +50,9 @@ Built without any dynamic or static runtime dependencies (`link_libc = false`), 
 
 ## 🚀 Key Features
 
-* 🚫 **Zero Dependencies:** No C/C++ libraries, not even `libc`. Clean binary portability and minimal attack surface.
+* 🚫 **Zero Dependencies (Default CPU Build):** No C/C++ libraries, not even `libc` (`link_libc = false`). Clean binary portability and minimal attack surface.
+* 🎮 **Optional Vulkan 1.1 GPU Compute (`-Dvulkan=true`, `--gpu-layers` / `-ngl N`):** Pure-Zig Vulkan 1.1 ABI with dynamic loading of `libvulkan.so.1` / `vulkan-1.dll`, 13 embedded precompiled SPIR-V compute shaders (no Vulkan SDK required at build time), and hybrid CPU/GPU layer offloading with atomic `shared_kv_layers` CPU fallback.
+* 🧱 **Modular 4-Layer Architecture & Differential Verification:** Strict acyclic package layering (`runtime → arch → backend → core`), declarative architecture capability descriptors in `core/config.zig`, pure-scalar `ScalarRef` differential test oracle, and zero-overhead comptime tensor tracer (`-Dtrace=true`, `--trace-layer`).
 * ⚡ **x8-Interleaved Weight Repacking & SIMD/VNNI:** Proprietary memory packing layout (including `Q2_K`/`Q3_K` and `Q4_0`–`Q6_K`/`Q8_0`) allowing AVX2 (`vpmaddubsw`, `vpmaddwd`, `vpsignb`) and VNNI (`vpdpbusd`) to compute 8 row dot-products concurrently on Linux and Windows with zero horizontal reductions.
 * 🧠 **Comprehensive Architecture Support:**
   * **Google Gemma 4:** Full support for PLE (gated residuals), dual RoPE (SWA / Global), normalization layers, and shared KV projections.
@@ -57,7 +60,7 @@ Built without any dynamic or static runtime dependencies (`link_libc = false`), 
   * **Liquid LFM-2, LFM-2.5, LFM-3:** Short-conv + GQA hybrid layers, sandwich norms, SWA.
   * **Llama 2 / 3 / 3.1 / 3.2 / Mistral / TinyLlama:** Full LLaMA stack with `rope_freqs`.
   * **Qwen 2 / Qwen 3:** Full support including reasoning think blocks (`--no-think`).
-  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B with parallel CSR expert routing (DeepSeek MLA is currently WIP).
+  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B with parallel CSR expert routing (`MlaAttentionOf` descriptor & `ScalarRef.mlaAttentionCausal` oracle ready for DeepSeek MLA; end-to-end loader WIP).
 * 📦 **Extreme KV Cache Compression:**
   * **q2_k (Hybrid 2-bit QuaRot):** 2-bit $K$ + 4-bit $V$ with FWHT rotation. **4.57× memory reduction** with excellent attention fidelity (cosine similarity **0.9822**).
   * **q2_0 (Pure 2-bit):** 6.4× memory compression.
@@ -91,14 +94,21 @@ Requires [Zig](https://ziglang.org/download/) **0.17.1**.
 git clone https://github.com/pylypenko99/zinfer.git
 cd zinfer
 
-# Build optimized binary (auto-detects AVX2 / AVX-512 / FMA)
+# Build optimized CPU binary (zero-libc, auto-detects AVX2 / AVX-512 / FMA)
 zig build -Doptimize=fast
 
-# Cross-compile for Windows (standalone .exe, zero dependencies)
+# Build with optional Vulkan 1.1 GPU offload (--gpu-layers / -ngl N)
+zig build -Doptimize=fast -Dvulkan=true
+
+# Build with comptime tensor trace diagnostics (--trace-layer)
+zig build -Doptimize=fast -Dtrace=true
+
+# Cross-compile for Windows (standalone .exe; add -Dvulkan=true for GPU offload)
 zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Run test suite (81 unit tests)
-zig test -Osafe -mcpu=native src/tests.zig
+# Run test suites (95 CPU tests, or 97 tests including live Vulkan GPU checks)
+zig build test
+zig build test -Dvulkan=true
 ```
 
 The resulting binary will be placed at `zig-out/bin/zinfer`.
@@ -145,6 +155,12 @@ curl http://localhost:8080/v1/chat/completions \
     "messages": [{"role": "user", "content": "Hello! Write a hello world in Zig."}],
     "temperature": 0.2
   }'
+```
+
+### 6. Hybrid Vulkan GPU Offload (`-ngl` / `--gpu-layers`)
+When built with `-Dvulkan=true`, supported transformer layers can be offloaded to a Vulkan 1.1 GPU while unsupported layers automatically remain on CPU:
+```sh
+./zig-out/bin/zinfer -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "The capital of France is" -n 64 --gpu-layers 30
 ```
 
 ---
@@ -198,46 +214,68 @@ Measured directly against `llama.cpp` (AVX-512 VNNI):
 
 ## 🏗️ Architecture & Codebase
 
-The codebase is split into modular components without cyclic dependencies:
+The codebase is organized into **4 strict one-way layers** (`runtime → arch → backend → core`) without cyclic dependencies:
 
 ```
 src/
-├── main.zig        # CLI entry point, chat loop, benchmark runner
-├── server.zig      # Zero-libc HTTP server (OpenAI API, SSE streaming)
-├── chat.zig        # Chat template renderer & prompt-injection-safe segmented tokenization
-├── loader.zig      # GGUF loading, weight materialization, and x8 repacking
-├── model.zig       # Transformer runtime State, attention/short-conv mixers, and forwardBatch
-├── matmul.zig      # Activation buffers, parallel matmul/FFN dispatch, and RMSNorm kernels
-├── moe.zig         # Mixture-of-Experts CSR bucketing, routing, and shared expert execution
-├── lm_head.zig     # Two-stage coarse-to-fine vocabulary pruning and parallel softcap
-├── kv_quant.zig    # KV-cache quantization, FWHT, PMM estimator, and tile packers
-├── attention.zig   # FlashAttention and 2/4/8-bit attention kernels
-├── ffn.zig         # Activation functions (SiLU, GeLU), SwiGLU, MoE top-K routing
-├── rope.zig        # RoPE frequency precomputation, NTK scaling, 2D rotary embedding
-├── repack.zig      # x8 matrix weight repacking (Q2_K..Q8_0), SIMD GEMM/GEMV microkernels
-├── quant.zig       # Block quantization & VNNI/AVX2 kernels (Q2_K..Q6_K, Q8_0, Q8_K)
-├── config.zig      # GGUF architecture metadata parser and validator
-├── gguf.zig        # Zero-copy binary GGUF reader
-├── pool.zig        # Lock-free thread pool with two-phase spin/futex waiting
-├── platform.zig    # Linux/Windows OS primitives (mmap, madvise, hugepages, sockets)
-├── gen.zig         # Autoregressive generation loop, Tree Speculation controller
-├── grammar.zig     # Zero-alloc FSM JSON validator for logit masking
-├── sampler.zig     # SIMD argmax, temperature, top-k/top-p, min-p, DRY, XTC
-├── tokenizer.zig   # Byte-BPE / SentencePiece with min-heap priority queue & Unicode
-└── tests.zig       # Unified test runner (81 tests)
+├── main.zig                    # Thin CLI entry point
+├── tests.zig                   # Unified test registry (95 CPU / 97 with Vulkan)
+├── core/                       # Value types, GGUF metadata, OS primitives & contracts
+│   ├── config.zig              # Declarative architecture capability config & effective helpers
+│   ├── gguf.zig                # Zero-copy binary GGUF reader
+│   ├── platform.zig            # Linux/Windows OS primitives (mmap, madvise, hugepages, sockets)
+│   ├── tensor.zig              # Backend-agnostic RawTensor, *Of(T) & MlaAttentionOf descriptors
+│   └── trace.zig               # Comptime-gated activation & logit tracer (-Dtrace=true)
+├── backend/                    # Compute backends, scalar oracle & hybrid planner
+│   ├── iface.zig               # Comptime backend contract verifier (assertBackend)
+│   ├── plan.zig                # Atomic CPU/GPU hybrid planner (shared_kv_layers-aware)
+│   ├── cpu/                    # Zero-libc AVX2 / AVX-512 / VNNI compute backend
+│   │   ├── backend.zig         # CpuBackend, CpuBackend.Workspace, KV caches, activations
+│   │   ├── weights.zig         # CpuWeights, CpuModel, x8 repacking (skips Vulkan layers)
+│   │   ├── matmul.zig          # Parallel matmul/FFN dispatch & RMSNorm kernels
+│   │   ├── attention.zig       # FlashAttention & 2/4/8-bit attention kernels
+│   │   ├── ffn.zig             # Activations (SiLU, GeLU), SwiGLU, MoE top-K routing
+│   │   ├── rope.zig            # RoPE frequency precomputation, NTK scaling, 2D rotary embedding
+│   │   ├── repack.zig          # x8 matrix weight repacking (Q2_K..Q8_0), SIMD GEMM/GEMV microkernels
+│   │   ├── quant.zig           # Block quantization & VNNI/AVX2 kernels (Q2_K..Q6_K, Q8_0, Q8_K)
+│   │   ├── kv_quant.zig        # KV-cache quantization, FWHT, PMM estimator & tile packers
+│   │   ├── lm_head.zig         # Two-stage coarse-to-fine vocabulary pruning & softcap
+│   │   ├── moe.zig             # Mixture-of-Experts CSR bucketing, routing & shared experts
+│   │   └── pool.zig            # Lock-free thread pool with two-phase spin/futex waiting
+│   ├── ref/
+│   │   └── scalar.zig          # Pure scalar f32/f64 oracle for differential unit tests
+│   └── vulkan/                 # Optional Vulkan 1.1 compute backend (-Dvulkan=true)
+│       ├── vk.zig              # Pure-Zig Vulkan 1.1 ABI & dynamic libvulkan loader
+│       ├── device.zig          # Device, GpuBuf, SPIR-V pipelines & differential GPU tests
+│       ├── backend.zig         # VulkanWeights, VulkanWorkspace (zero-cost stubs when disabled)
+│       └── shaders/            # 13 precompiled SPIR-V shaders + GLSL compute sources
+├── arch/                       # Model loading & transformer forward pass
+│   ├── loader.zig              # Pure GGUF ModelDesc loader (mmap, layer mapping)
+│   └── model.zig               # Transformer State, forwardBatchWith & forwardBatchHybrid
+└── runtime/                    # CLI, generation loop, sampler, tokenizer & HTTP server
+    ├── main.zig                # CLI parser (--gpu-layers, --trace-layer), chat & bench runner
+    ├── gen.zig                 # Autoregressive generation loop & Tree Speculation controller
+    ├── server.zig              # HTTP server (OpenAI API /v1/chat/completions, /v1/responses, SSE)
+    ├── chat.zig                # Chat template renderer & prompt-injection-safe tokenization
+    ├── grammar.zig             # Zero-alloc FSM JSON validator for logit masking
+    ├── sampler.zig             # SIMD argmax, temperature, top-k/top-p, min-p, DRY, XTC
+    └── tokenizer.zig           # Byte-BPE / SentencePiece with min-heap priority queue & Unicode
 ```
 
 ---
 
 ## 🧪 Testing
 
-Deterministic token-for-token verification is performed across architectures:
+Deterministic token-for-token verification and differential tests against the pure scalar `ScalarRef` oracle are run across architectures:
 * Greedy decoding (`--temp 0`) strictly matches `llama.cpp` on Llama-3.2, Gemma 4, Qwen3, and LFM3.
-* All 81 unit tests pass with zero warnings:
+* **95 unit tests** (zero-libc default build) verify FWHT orthogonality, PMM asymmetric shift, GeLU/SwiGLU math, top-K routing, Q2_K/Q3_K x8 repacking, chat templates, HTTP/SSE validation, BPE merges, hybrid layer planning, and backend contracts; `-Dvulkan=true` adds live Vulkan GPU compute tests (`97/97`):
 
 ```sh
-$ zig test -Osafe -mcpu=native src/tests.zig
-All 81 tests passed.
+$ zig build test --summary all
+95/95 tests passed.
+
+$ zig build test -Dvulkan=true --summary all
+97/97 tests passed.
 ```
 
 ---

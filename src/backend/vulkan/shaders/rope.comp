@@ -1,0 +1,42 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DataV        { float v_data[]; };
+layout(set = 0, binding = 1) readonly buffer CS   { float rope_cs[]; };
+
+layout(push_constant) uniform Push {
+    uint nt;
+    uint n_heads;
+    uint head_dim;
+    uint n_rot;
+    uint neox;
+    uint cs_stride;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    uint half_rot = pc.n_rot >> 1u;
+    uint total = pc.n_heads * half_rot;
+    if (t >= pc.nt || gid >= total) return;
+
+    uint h = gid / half_rot;
+    uint i = gid % half_rot;
+    uint cs_base = t * pc.cs_stride;
+    float c = rope_cs[cs_base + i];
+    float s = rope_cs[cs_base + half_rot + i];
+
+    uint v_base = (t * pc.n_heads + h) * pc.head_dim;
+    if (pc.neox != 0u) {
+        float a = v_data[v_base + i];
+        float b = v_data[v_base + half_rot + i];
+        v_data[v_base + i] = a * c - b * s;
+        v_data[v_base + half_rot + i] = a * s + b * c;
+    } else {
+        float a = v_data[v_base + 2u * i];
+        float b = v_data[v_base + 2u * i + 1u];
+        v_data[v_base + 2u * i] = a * c - b * s;
+        v_data[v_base + 2u * i + 1u] = a * s + b * c;
+    }
+}

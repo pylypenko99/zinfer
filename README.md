@@ -9,9 +9,10 @@
 [![CI](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml/badge.svg)](https://github.com/pylypenko99/zinfer/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pylypenko99/zinfer?logo=github&color=blue)](https://github.com/pylypenko99/zinfer/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#архітектура)
+[![Dependencies](https://img.shields.io/badge/Dependencies-0%20(no%20libc)-brightgreen)](#архітектура-та-структура-кодової-бази)
+[![Vulkan](https://img.shields.io/badge/Vulkan-1.1%20(optional)-red?logo=vulkan&logoColor=white)](#швидкий-старт)
 [![Speedup](https://img.shields.io/badge/vs%20llama.cpp-+20%E2%80%9350%25-success)](#швидкість-і-бенчмарки)
-[![Tests](https://img.shields.io/badge/Tests-67%2F67%20passing-brightgreen)](#тестування)
+[![Tests](https://img.shields.io/badge/Tests-95%2F95%20passing-brightgreen)](#тестування-та-коректність)
 
 [**Українська**](README.md) · [**English**](README.en.md) · [**Науковий роудмап**](ROADMAP.md)
 
@@ -49,7 +50,9 @@
 
 ## 🚀 Ключові можливості
 
-* 🚫 **Нуль залежностей:** Жодних C/C++ бібліотек, навіть без libc. Повна бінарна портативність та захист від вразливостей.
+* 🚫 **Нуль залежностей (CPU за замовчуванням):** Жодних C/C++ бібліотек, навіть без libc (`link_libc = false`). Повна бінарна портативність та мінімальна поверхня атаки.
+* 🎮 **Опціональний Vulkan 1.1 GPU-бекенд (`-Dvulkan=true`, `--gpu-layers` / `-ngl N`):** Pure-Zig ABI Vulkan 1.1 із динамічним завантаженням `libvulkan.so.1`/`vulkan-1.dll`, 13 вбудованими SPIR-V compute-шейдерами (Vulkan SDK не потрібен під час збірки) та гібридним CPU/GPU плануванням з атомарним fallback для `shared_kv_layers`.
+* 🧱 **4-шарова модульна архітектура та диференціальна верифікація:** Суворі ациклічні шари (`runtime → arch → backend → core`), декларативні можливості архітектур у `core/config.zig`, чисто-скалярний оракул `ScalarRef` для пошарової перевірки точності та нуль-накладний comptime-трейсер (`-Dtrace=true`, `--trace-layer`).
 * ⚡ **x8-інтерлівінг ваг та SIMD/VNNI:** Спеціальний формат пам'яті матриць (включно з `Q2_K`/`Q3_K` та `Q4_0`–`Q6_K`/`Q8_0`), що дозволяє AVX2 (`vpmaddubsw`, `vpmaddwd`, `vpsignb`) та VNNI (`vpdpbusd`) обчислювати 8 результатів одночасно на Linux і Windows без горизонтальних редукцій.
 * 🧠 **Широка підтримка архітектур:**
   * **Google Gemma 4:** Повна підтримка PLE (gated residuals), дуального RoPE (SWA / Global), нормалізацій та shared KV-шарів.
@@ -57,7 +60,7 @@
   * **Liquid LFM-2, LFM-2.5, LFM-3:** Гібридні шари short-conv + GQA, sandwich norms, SWA.
   * **Llama 2 / Llama 3.x / Mistral / TinyLlama:** Повний стек LLaMA з `rope_freqs`.
   * **Qwen 2 / Qwen 3:** Повна підтримка think-блоків (`--no-think`).
-  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B з паралельною CSR-маршрутизацією (DeepSeek MLA наразі в розробці).
+  * **MoE (Mixture of Experts):** Qwen2-MoE, Mixtral 8x7B з паралельною CSR-маршрутизацією (дескриптор `MlaAttentionOf` та скалярний оракул `ScalarRef.mlaAttentionCausal` готові для DeepSeek MLA; повний GGUF loader у розробці).
 * 📦 **Екстремальне стиснення KV-кешу:**
   * **q2_k (Гібридний 2-бітний QuaRot):** 2-бітний $K$ + 4-бітний $V$ з FWHT-обертанням. **4.57× економія пам'яті** з відмінною збереженістю уваги (косинусна схожість **0.9822**).
   * **q2_0 (Чистий 2-бітний):** 6.4× компресія пам'яті.
@@ -91,14 +94,21 @@
 git clone https://github.com/pylypenko99/zinfer.git
 cd zinfer
 
-# Збірка максимальної швидкодії (автовизначення AVX2 / AVX-512 / FMA)
+# Збірка максимальної швидкодії CPU (zero-libc, автовизначення AVX2 / AVX-512 / FMA)
 zig build -Doptimize=fast
 
-# Крос-компіляція під Windows (автономний .exe без зовнішніх бібліотек)
+# Опціональна збірка з підтримкою Vulkan 1.1 GPU (--gpu-layers / -ngl N)
+zig build -Doptimize=fast -Dvulkan=true
+
+# Збірка з пошаровим діагностичним трасуванням тензорів (--trace-layer)
+zig build -Doptimize=fast -Dtrace=true
+
+# Крос-компіляція під Windows (автономний .exe; додайте -Dvulkan=true для GPU)
 zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3
 
-# Запуск набору 81 автоматичного юніт-тесту
-zig test -Osafe -mcpu=native src/tests.zig
+# Запуск юніт-тестів (95 CPU-тестів, або 97 тестів включно з Vulkan GPU)
+zig build test
+zig build test -Dvulkan=true
 ```
 
 Бінарний файл буде створено в `zig-out/bin/zinfer`.
@@ -145,6 +155,12 @@ curl http://localhost:8080/v1/chat/completions \
     "messages": [{"role": "user", "content": "Привіт! Напиши hello world на Zig"}],
     "temperature": 0.2
   }'
+```
+
+### 6. Гібридний GPU-оффлоад через Vulkan (`-ngl` / `--gpu-layers`)
+За збірки з `-Dvulkan=true` можна виносити вказану кількість шарів на GPU Vulkan 1.1 (підтримувані шари йдуть на GPU, решта автоматично виконується на CPU):
+```sh
+./zig-out/bin/zinfer -m models/SmolLM2-135M-Instruct-Q4_K_M.gguf -p "The capital of France is" -n 64 --gpu-layers 30
 ```
 
 ---
@@ -198,46 +214,68 @@ curl http://localhost:8080/v1/chat/completions \
 
 ## 🏗️ Архітектура та структура кодової бази
 
-Проєкт розбито на чіткі модулі без циклічних залежностей:
+Проєкт організовано у **4 суворо односпрямовані шари** (`runtime → arch → backend → core`) без циклічних залежностей:
 
 ```
 src/
-├── main.zig        # Точка входу CLI, чат-цикл, бенчмарк-раннер
-├── server.zig      # Zero-libc HTTP сервер (OpenAI API, SSE стрімінг)
-├── chat.zig        # Рендеринг чат-шаблонів та сегментована токенізація (захист від ін'єкцій)
-├── loader.zig      # Завантаження GGUF, матеріалізація та x8-репакінг ваг
-├── model.zig       # Стан виконання (State), attention/short-conv та forwardBatch
-├── matmul.zig      # Буфери активацій, паралельний matmul/FFN dispatch та RMSNorm ядра
-├── moe.zig         # Mixture-of-Experts (CSR-бакетінг, роутинг, спільні експерти)
-├── lm_head.zig     # Двоетапний coarse-to-fine прунінг словника та softcap
-├── kv_quant.zig    # Квантизація KV-кешу, FWHT, PMM оцінювач та пакування тайлів
-├── attention.zig   # FlashAttention, 2/4/8-бітні ядра уваги
-├── ffn.zig         # Активації (SiLU, GeLU), SwiGLU, MoE top-K routing
-├── rope.zig        # Обчислення частот RoPE, NTK-масштабування, 2D rotary embedding
-├── repack.zig      # x8 інтерлівінг ваг матриць (Q2_K..Q8_0), SIMD GEMM/GEMV ядра
-├── quant.zig       # Блочне квантування та VNNI/AVX2 добутки (Q2_K..Q6_K, Q8_0, Q8_K)
-├── config.zig      # Парсинг метаданих архітектури GGUF
-├── gguf.zig        # Парсер бінарного формату GGUF
-├── pool.zig        # Безсистемний тред-пул з двофазним очікуванням (spin + futex)
-├── platform.zig    # Системні виклики Linux/Windows (mmap, madvise, hugepages, sockets)
-├── gen.zig         # Генератор токенів, адаптивний Tree Speculation контролер
-├── grammar.zig     # FSM-валідатор JSON для маскування логітів
-├── sampler.zig     # SIMD argmax, температура, top-k/top-p, min-p, DRY, XTC
-├── tokenizer.zig   # Byte-BPE / SentencePiece з min-heap чергою та Unicode
-└── tests.zig       # Комплексний набір юніт-тестів (81 тест)
+├── main.zig                    # Тонка точка входу CLI
+├── tests.zig                   # Єдиний реєстр юніт-тестів (95 CPU / 97 із Vulkan)
+├── core/                       # Дані, метадані, системний шар і контракти (без runtime/arch/backend)
+│   ├── config.zig              # Декларативні параметри архітектур та можливостей моделей
+│   ├── gguf.zig                # Zero-copy парсер бінарного формату GGUF
+│   ├── platform.zig            # Системні виклики Linux/Windows (mmap, madvise, hugepages, sockets)
+│   ├── tensor.zig              # Backend-незалежні дескриптори RawTensor, *Of(T) і MlaAttentionOf
+│   └── trace.zig               # Comptime-опціональний трейсер активацій (-Dtrace=true)
+├── backend/                    # Реалізації обчислень (CPU, оракул, GPU) та планувальник
+│   ├── iface.zig               # Comptime-контракт бекенду (assertBackend)
+│   ├── plan.zig                # Атомарний гібридний планувальник CPU/GPU (shared_kv_layers)
+│   ├── cpu/                    # Zero-libc AVX2 / AVX-512 / VNNI бекенд
+│   │   ├── backend.zig         # CpuBackend, CpuBackend.Workspace, KV-кеші, буфери активацій
+│   │   ├── weights.zig         # CpuWeights, CpuModel, x8-репакінг (пропуск для Vulkan-шарів)
+│   │   ├── matmul.zig          # Паралельний matmul/FFN dispatch та RMSNorm ядра
+│   │   ├── attention.zig       # FlashAttention, 2/4/8-бітні ядра уваги
+│   │   ├── ffn.zig             # Активації (SiLU, GeLU), SwiGLU, MoE top-K routing
+│   │   ├── rope.zig            # Обчислення частот RoPE, NTK-масштабування, 2D rotary embedding
+│   │   ├── repack.zig          # x8 інтерлівінг ваг матриць (Q2_K..Q8_0), SIMD GEMM/GEMV ядра
+│   │   ├── quant.zig           # Блочне квантування та VNNI/AVX2 добутки (Q2_K..Q6_K, Q8_0, Q8_K)
+│   │   ├── kv_quant.zig        # Квантизація KV-кешу, FWHT, PMM оцінювач та пакування тайлів
+│   │   ├── lm_head.zig         # Двоетапний coarse-to-fine прунінг словника та softcap
+│   │   ├── moe.zig             # Mixture-of-Experts (CSR-бакетінг, роутинг, спільні експерти)
+│   │   └── pool.zig            # Безсистемний тред-пул з двофазним очікуванням (spin + futex)
+│   ├── ref/
+│   │   └── scalar.zig          # Чисто-скалярний f32/f64 математичний оракул для диференціальних тестів
+│   └── vulkan/                 # Опціональний Vulkan 1.1 compute-бекенд (-Dvulkan=true)
+│       ├── vk.zig              # Pure-Zig Vulkan 1.1 ABI та завантажувач libvulkan.so.1 / vulkan-1.dll
+│       ├── device.zig          # Device, GpuBuf, SPIR-V пайплайни та GPU диференціальні тести
+│       ├── backend.zig         # VulkanWeights, VulkanWorkspace (заглушки при -Dvulkan=false)
+│       └── shaders/            # 13 скомпільованих SPIR-V шейдерів + .comp джерела
+├── arch/                       # Завантаження та диспетчеризація трансформера
+│   ├── loader.zig              # Чистий дескриптор ModelDesc (mmap, мапінг шарів)
+│   └── model.zig               # State, forwardBatchWith та гібридний CPU/GPU forwardBatchHybrid
+└── runtime/                    # CLI, генерація, семплер, токенізатор, HTTP-сервер
+    ├── main.zig                # CLI прапорці (--gpu-layers, --trace-layer), чат і бенчмарк
+    ├── gen.zig                 # Авторегресійна генерація, адаптивний Tree Speculation контролер
+    ├── server.zig              # HTTP сервер (OpenAI API /v1/chat/completions, /v1/responses, SSE)
+    ├── chat.zig                # Рендеринг чат-шаблонів та сегментована токенізація
+    ├── grammar.zig             # FSM-валідатор JSON для маскування логітів
+    ├── sampler.zig             # SIMD argmax, температура, top-k/top-p, min-p, DRY, XTC
+    └── tokenizer.zig           # Byte-BPE / SentencePiece з min-heap чергою та Unicode
 ```
 
 ---
 
 ## 🧪 Тестування та коректність
 
-Коректність обчислень регулярно звіряється токен-у-токен:
+Коректність обчислень регулярно звіряється токен-у-токен та через диференціальні тести проти скалярного оракула `ScalarRef`:
 * Жадібний вивід (`--temp 0`) збігається з `llama.cpp` на моделях Llama-3.2, Gemma 4, Qwen3 та LFM3.
-* Всі 81 юніт-тестів перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, Q2_K/Q3_K x8 репакінг, чат-шаблони, HTTP/SSE валідацію, злиття BPE та квантизацію:
+* **95 юніт-тестів** у типовій збірці без `libc` перевіряють ортогональність FWHT, асиметричний зсув ПММ, математику GeLU/SwiGLU, top-K routing, Q2_K/Q3_K x8 репакінг, чат-шаблони, HTTP/SSE валідацію, злиття BPE, гібридне планування та контракти бекендів; із `-Dvulkan=true` додаються живі GPU-тести (`97/97`):
 
 ```sh
-$ zig test -Osafe -mcpu=native src/tests.zig
-All 81 tests passed.
+$ zig build test --summary all
+95/95 tests passed.
+
+$ zig build test -Dvulkan=true --summary all
+97/97 tests passed.
 ```
 
 ---

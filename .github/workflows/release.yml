@@ -59,6 +59,16 @@ jobs:
           zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v4 -Dstrip=true
           cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx512.exe
 
+      - name: Build Linux AVX2 Vulkan binary (x86_64-v3)
+        run: |
+          zig build -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
+          cp zig-out/bin/zinfer release-assets/zinfer-linux-x86_64-avx2-vulkan
+
+      - name: Build Windows AVX2 Vulkan binary
+        run: |
+          zig build -Dtarget=x86_64-windows -Doptimize=fast -Dcpu=x86_64_v3 -Dvulkan=true -Dstrip=true
+          cp zig-out/bin/zinfer.exe release-assets/zinfer-windows-x86_64-avx2-vulkan.exe
+
       - name: Generate SHA256 Checksums
         run: |
           cd release-assets

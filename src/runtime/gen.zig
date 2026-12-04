@@ -1,7 +1,7 @@
 //! Generation loop shared by the CLI and the HTTP server: sampling plus
 //! n-gram or draft-model speculative decoding, with timing stats.
 const std = @import("std");
-const model_mod = @import("model.zig");
+const model_mod = @import("../arch/model.zig");
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const sampler_mod = @import("sampler.zig");
 pub const grammar_mod = @import("grammar.zig");
@@ -251,7 +251,7 @@ pub const Gen = struct {
         g.truncate(keep);
         g.smp.reset();
         if (g.draft_st != null) if (g.draft_smp) |ds| ds.reset();
-        return g.generate(prompt, keep, g.st.conv_state.len > 0, n, sink);
+        return g.generate(prompt, keep, g.st.ws.conv_state.len > 0, n, sink);
     }
 
     /// Longest cached prefix of `prompt` both caches can be cut back to. At
@@ -268,7 +268,7 @@ pub const Gen = struct {
         if (g.draft_st) |d| {
             if (limit < d.pos and d.model.cfg.swa_window > 0 and d.pos > d.model.cfg.swa_window) return 0;
         }
-        if (g.st.conv_state.len == 0 or limit == g.st.pos) return limit;
+        if (g.st.ws.conv_state.len == 0 or limit == g.st.pos) return limit;
         if (g.n_snaps == 0 or limit < g.snap_pos) return 0;
         return g.snap_pos + @min(limit - g.snap_pos, g.n_snaps - 1);
     }
@@ -277,7 +277,7 @@ pub const Gen = struct {
     fn truncate(g: *Gen, keep: usize) void {
         if (keep == g.st.pos) return;
         if (keep == 0) return g.reset();
-        const sz = g.st.conv_state.len;
+        const sz = g.st.ws.conv_state.len;
         if (sz == 0) {
             g.st.truncate(keep, &.{});
         } else {
@@ -360,7 +360,7 @@ pub const Gen = struct {
             .ntk_ctx = expectedNtkCtx(st, c),
             .pos = @intCast(st.pos),
             .n_tokens = @intCast(g.cached.items.len),
-            .conv_len = @intCast(st.conv_state.len),
+            .conv_len = @intCast(st.ws.conv_state.len),
             .snap_pos = @intCast(g.snap_pos),
             .n_snaps = @intCast(g.n_snaps),
         };
@@ -373,12 +373,12 @@ pub const Gen = struct {
             hasher.update(slice);
             try writer.interface.writeAll(slice);
         }
-        if (st.conv_state.len > 0) {
-            const slice = std.mem.sliceAsBytes(st.conv_state);
+        if (st.ws.conv_state.len > 0) {
+            const slice = std.mem.sliceAsBytes(st.ws.conv_state);
             hasher.update(slice);
             try writer.interface.writeAll(slice);
             if (g.n_snaps > 0) {
-                const snap_slice = std.mem.sliceAsBytes(g.snaps[0 .. g.n_snaps * st.conv_state.len]);
+                const snap_slice = std.mem.sliceAsBytes(g.snaps[0 .. g.n_snaps * st.ws.conv_state.len]);
                 hasher.update(snap_slice);
                 try writer.interface.writeAll(snap_slice);
             }
@@ -392,22 +392,22 @@ pub const Gen = struct {
                     const tb_k = st.cache_type.kTileBytes(h_dim);
                     const tb_v = st.cache_type.vTileBytes(h_dim);
                     const is_swa = A.swa and c.swa_window > 0;
-                    const max_tiles = st.slot_tiles[A.kv_slot];
+                    const max_tiles = st.ws.slot_tiles[A.kv_slot];
                     const tiles = kvCacheTiles(st.pos, is_swa, max_tiles);
                     const k_bytes_per_head = tiles * tb_k;
                     const v_bytes_per_head = tiles * tb_v;
                     for (0..A.n_kv_heads) |kh| {
                         const base_k = st.cacheIndex(A.kv_slot, kh);
                         const base_v = st.vCacheIndex(A.kv_slot, kh);
-                        const k_slice = st.k_cache[base_k .. base_k + k_bytes_per_head];
-                        const v_slice = st.v_cache[base_v .. base_v + v_bytes_per_head];
+                        const k_slice = st.ws.k_cache[base_k .. base_k + k_bytes_per_head];
+                        const v_slice = st.ws.v_cache[base_v .. base_v + v_bytes_per_head];
                         hasher.update(k_slice);
                         try writer.interface.writeAll(k_slice);
                         hasher.update(v_slice);
                         try writer.interface.writeAll(v_slice);
                     }
                 },
-                .shortconv => {},
+                .shortconv, .mla => {},
             }
         }
         const checksum = hasher.final();
@@ -455,7 +455,7 @@ pub const Gen = struct {
 
         if (hdr.pos > st.ctx) return error.ContextFull;
         if (hdr.n_tokens != hdr.pos) return error.InvalidCache;
-        if (hdr.conv_len != st.conv_state.len) return error.IncompatibleCache;
+        if (hdr.conv_len != st.ws.conv_state.len) return error.IncompatibleCache;
         if (hdr.n_snaps > model_mod.max_spec + 1) return error.InvalidCache;
         if (hdr.n_snaps > 0 and (hdr.snap_pos > hdr.pos or hdr.snap_pos + hdr.n_snaps - 1 > hdr.pos)) return error.InvalidCache;
 
@@ -471,8 +471,8 @@ pub const Gen = struct {
             hasher.update(slice);
             for (g.cached.items) |t| if (t >= c.vocab) return error.InvalidCache;
         }
-        if (st.conv_state.len > 0) {
-            const slice = std.mem.sliceAsBytes(st.conv_state);
+        if (st.ws.conv_state.len > 0) {
+            const slice = std.mem.sliceAsBytes(st.ws.conv_state);
             reader.interface.readSliceAll(slice) catch |e| switch (e) {
                 error.EndOfStream => return error.InvalidCache,
                 else => return e,
@@ -480,13 +480,13 @@ pub const Gen = struct {
             hasher.update(slice);
             if (hdr.n_snaps > 0) {
                 const n_snaps: usize = @intCast(hdr.n_snaps);
-                const snap_elems = n_snaps * st.conv_state.len;
+                const snap_elems = n_snaps * st.ws.conv_state.len;
                 if (g.snaps.len < snap_elems) {
                     if (g.snaps.len > 0) {
                         g.gpa.free(g.snaps);
                         g.snaps = &.{};
                     }
-                    g.snaps = try g.gpa.alloc(f32, (model_mod.max_spec + 1) * st.conv_state.len);
+                    g.snaps = try g.gpa.alloc(f32, (model_mod.max_spec + 1) * st.ws.conv_state.len);
                 }
                 const snap_slice = std.mem.sliceAsBytes(g.snaps[0..snap_elems]);
                 reader.interface.readSliceAll(snap_slice) catch |e| switch (e) {
@@ -508,15 +508,15 @@ pub const Gen = struct {
                     const tb_k = st.cache_type.kTileBytes(h_dim);
                     const tb_v = st.cache_type.vTileBytes(h_dim);
                     const is_swa = A.swa and c.swa_window > 0;
-                    const max_tiles = st.slot_tiles[A.kv_slot];
+                    const max_tiles = st.ws.slot_tiles[A.kv_slot];
                     const tiles = kvCacheTiles(pos, is_swa, max_tiles);
                     const k_bytes_per_head = tiles * tb_k;
                     const v_bytes_per_head = tiles * tb_v;
                     for (0..A.n_kv_heads) |kh| {
                         const base_k = st.cacheIndex(A.kv_slot, kh);
                         const base_v = st.vCacheIndex(A.kv_slot, kh);
-                        const k_slice = st.k_cache[base_k .. base_k + k_bytes_per_head];
-                        const v_slice = st.v_cache[base_v .. base_v + v_bytes_per_head];
+                        const k_slice = st.ws.k_cache[base_k .. base_k + k_bytes_per_head];
+                        const v_slice = st.ws.v_cache[base_v .. base_v + v_bytes_per_head];
                         reader.interface.readSliceAll(k_slice) catch |e| switch (e) {
                             error.EndOfStream => return error.InvalidCache,
                             else => return e,
@@ -529,7 +529,7 @@ pub const Gen = struct {
                         hasher.update(v_slice);
                     }
                 },
-                .shortconv => {},
+                .shortconv, .mla => {},
             }
         }
 
@@ -617,7 +617,7 @@ pub const Gen = struct {
         if (g.draft_st) |dst| _ = try dst.forwardN(tail_slice, 0);
         try history.appendSlice(g.gpa, tail_slice);
         if (snapshot) {
-            const sz = g.st.conv_state.len;
+            const sz = g.st.ws.conv_state.len;
             if (g.snaps.len == 0) g.snaps = try g.gpa.alloc(f32, (model_mod.max_spec + 1) * sz);
             for (0..tail + 1) |t| @memcpy(g.snaps[t * sz ..][0..sz], g.st.convCheckpointState(t));
             g.snap_pos = g.st.pos - tail;
@@ -1006,7 +1006,7 @@ pub const Gen = struct {
 test "reusablePrefix" {
     var g: Gen = undefined;
     var fake_st: model_mod.State = undefined;
-    fake_st.conv_state = &.{};
+    fake_st.ws.conv_state = &.{};
     var fake_model: model_mod.Model = undefined;
     fake_model.cfg.swa_window = 0;
     fake_st.model = &fake_model;
@@ -1090,25 +1090,25 @@ test "saveCache and loadCache roundtrip" {
     st.bmax = 512;
     st.cache_type = .f16;
     st.pos = 32; // 2 tiles of 16 tokens
-    st.conv_state = &.{};
-    st.conv_checkpoint = &.{};
+    st.ws.conv_state = &.{};
+    st.ws.conv_checkpoint = &.{};
 
     var slot_tiles = [_]usize{16};
     var slot_strides = [_]usize{16 * 32 * 32};
     var slot_offsets = [_]usize{0};
-    st.slot_tiles = &slot_tiles;
-    st.slot_strides = &slot_strides;
-    st.slot_offsets = &slot_offsets;
-    st.v_slot_strides = &slot_strides;
-    st.v_slot_offsets = &slot_offsets;
+    st.ws.slot_tiles = &slot_tiles;
+    st.ws.slot_strides = &slot_strides;
+    st.ws.slot_offsets = &slot_offsets;
+    st.ws.v_slot_strides = &slot_strides;
+    st.ws.v_slot_offsets = &slot_offsets;
 
     const cache_bytes = 16 * 32 * 32;
     var k_cache: [cache_bytes]u8 align(32) = undefined;
     var v_cache: [cache_bytes]u8 align(32) = undefined;
     for (&k_cache, 0..) |*b, i| b.* = @truncate(i * 3 + 1);
     for (&v_cache, 0..) |*b, i| b.* = @truncate(i * 7 + 5);
-    st.k_cache = &k_cache;
-    st.v_cache = &v_cache;
+    st.ws.k_cache = &k_cache;
+    st.ws.v_cache = &v_cache;
 
     var cached_toks: std.ArrayList(u32) = .empty;
     defer cached_toks.deinit(gpa);
@@ -1146,20 +1146,20 @@ test "saveCache and loadCache roundtrip" {
     st2.bmax = 512;
     st2.cache_type = .f16;
     st2.pos = 0;
-    st2.conv_state = &.{};
-    st2.conv_checkpoint = &.{};
-    st2.slot_tiles = &slot_tiles;
-    st2.slot_strides = &slot_strides;
-    st2.slot_offsets = &slot_offsets;
-    st2.v_slot_strides = &slot_strides;
-    st2.v_slot_offsets = &slot_offsets;
+    st2.ws.conv_state = &.{};
+    st2.ws.conv_checkpoint = &.{};
+    st2.ws.slot_tiles = &slot_tiles;
+    st2.ws.slot_strides = &slot_strides;
+    st2.ws.slot_offsets = &slot_offsets;
+    st2.ws.v_slot_strides = &slot_strides;
+    st2.ws.v_slot_offsets = &slot_offsets;
 
     var k_cache2: [cache_bytes]u8 align(32) = undefined;
     var v_cache2: [cache_bytes]u8 align(32) = undefined;
     @memset(&k_cache2, 0);
     @memset(&v_cache2, 0);
-    st2.k_cache = &k_cache2;
-    st2.v_cache = &v_cache2;
+    st2.ws.k_cache = &k_cache2;
+    st2.ws.v_cache = &v_cache2;
 
     var g2: Gen = undefined;
     g2.gpa = gpa;
@@ -1463,15 +1463,15 @@ test "saveCache and loadCache roundtrip for q4_0 and q2_k formats" {
         st1.bmax = 512;
         st1.cache_type = ct;
         st1.pos = 32;
-        st1.conv_state = &.{};
-        st1.conv_checkpoint = &.{};
-        st1.slot_offsets = &slot_off;
-        st1.slot_strides = &slot_str;
-        st1.v_slot_offsets = &v_slot_off;
-        st1.v_slot_strides = &v_slot_str;
-        st1.slot_tiles = &slot_tiles;
-        st1.k_cache = kc1;
-        st1.v_cache = vc1;
+        st1.ws.conv_state = &.{};
+        st1.ws.conv_checkpoint = &.{};
+        st1.ws.slot_offsets = &slot_off;
+        st1.ws.slot_strides = &slot_str;
+        st1.ws.v_slot_offsets = &v_slot_off;
+        st1.ws.v_slot_strides = &v_slot_str;
+        st1.ws.slot_tiles = &slot_tiles;
+        st1.ws.k_cache = kc1;
+        st1.ws.v_cache = vc1;
 
         var smp1 = try sampler_mod.Sampler.init(gpa, 1000, .{});
         defer smp1.deinit(gpa);
@@ -1492,8 +1492,8 @@ test "saveCache and loadCache roundtrip for q4_0 and q2_k formats" {
 
         var st2 = st1;
         st2.pos = 0;
-        st2.k_cache = kc2;
-        st2.v_cache = vc2;
+        st2.ws.k_cache = kc2;
+        st2.ws.v_cache = vc2;
 
         var smp2 = try sampler_mod.Sampler.init(gpa, 1000, .{});
         defer smp2.deinit(gpa);
@@ -1574,7 +1574,7 @@ test "Gen.maskAndSample guards non-finite logits and Gen.take blocks invalid gra
 test "Gen speculative budget cap respects max_new and records was_interrupted" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const pool = try @import("pool.zig").Pool.create(gpa, io, 1, false);
+    const pool = try model_mod.Pool.create(gpa, io, 1, false);
     defer pool.destroy(gpa);
 
     const vocab: usize = 16;
@@ -1603,7 +1603,7 @@ test "Gen speculative budget cap respects max_new and records was_interrupted" {
 
     var ones16: [dim]f32 = @splat(1.0);
     var inv_freq: [4]f32 = undefined;
-    model_mod.rope.ropeFreqs(10000.0, 1.0, null, &inv_freq);
+    model_mod.ropeFreqs(10000.0, 1.0, null, &inv_freq);
 
     const mk = struct {
         fn t(buf: []const f32, r: usize, c: usize) model_mod.Tensor {
