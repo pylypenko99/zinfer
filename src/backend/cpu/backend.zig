@@ -9,6 +9,7 @@ const gguf = @import("../../core/gguf.zig");
 const config_mod = @import("../../core/config.zig");
 const tensor_mod = @import("../../core/tensor.zig");
 const trace = @import("../../core/trace.zig");
+const imatrix_mod = @import("../../core/imatrix.zig");
 
 pub const pool_mod = @import("pool.zig");
 pub const quant = @import("quant.zig");
@@ -213,6 +214,7 @@ pub const CpuBackend = struct {
         conv_checkpoint: []f32,
         coarse_scores: []f32 = &.{},
         cands: []u32 = &.{},
+        imatrix: ?*imatrix_mod.ImatrixCollector = null,
 
         pub fn init(gpa: Allocator, model: *const CpuModel, pool: *Pool, ctx: usize, bmax: usize, cache_type: CacheType) !Workspace {
             const c = &model.cfg;
@@ -233,6 +235,7 @@ pub const CpuBackend = struct {
             s.gpa = gpa;
             s.model = model;
             s.pool = pool;
+            s.imatrix = null;
             s.ctx = ctx;
             const batch_cap = @max(bmax, max_spec + 1);
             s.bmax = batch_cap;
@@ -500,6 +503,10 @@ pub const CpuBackend = struct {
         }
 
         inline fn matmul(s: *Workspace, outs: []const MatOut, act: *Act) void {
+            if (s.imatrix) |im| {
+                const x = act.f[0 .. act.ntok * act.n];
+                for (outs) |o| im.record(@intFromPtr(o.w.data), x, act.ntok, act.n);
+            }
             matmul_mod.matmul(s.pool, outs, act);
         }
 
@@ -1023,6 +1030,11 @@ pub const CpuBackend = struct {
         const ffn_kind = quant.actKind(d.w_gate.typ);
         ws.fusedNorm(nt, ws.x.ptr, L.ffn_norm, ffn_kind);
         trace.emit(trace_filter, il, "ffn_norm", pos0, nt, ws.xn.f[0 .. nt * c.dim]);
+        if (ws.imatrix) |im| {
+            const x = ws.xn.f[0 .. nt * c.dim];
+            im.record(@intFromPtr(d.w_gate.data), x, nt, c.dim);
+            im.record(@intFromPtr(d.w_up.data), x, nt, c.dim);
+        }
         ws.xn.prepare(quant.actKind(d.w_up.typ), ws.pool);
         const l_ffn = d.w_gate.rows;
         const rc = matmul_mod.rowsChunk(l_ffn, ws.pool.nth);
@@ -1133,6 +1145,9 @@ pub const CpuBackend = struct {
         const out_kind = quant.actKind(m.output.typ);
         ws.fusedNorm(n_logits, ws.x.ptr + start * c.dim, m.out_norm, out_kind);
         if (m.cpu_weights.output_coarse != null and !disable_prune) {
+            if (ws.imatrix) |im| {
+                im.record(@intFromPtr(m.output.data), ws.xn.f[0 .. n_logits * c.dim], n_logits, c.dim);
+            }
             lm_head_mod.outputCoarseToFineBatch(
                 ws.pool,
                 &m.output,

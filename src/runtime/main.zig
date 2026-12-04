@@ -9,10 +9,15 @@ const gen_mod = @import("gen.zig");
 const chat_mod = @import("chat.zig");
 const platform = @import("../core/platform.zig");
 const trace = @import("../core/trace.zig");
+const quantize_cpu = @import("../backend/cpu/quantize.zig");
+const quantizer = @import("../arch/quantizer.zig");
+const eval_mod = @import("eval.zig");
 const Timer = gen_mod.Timer;
 
 const usage =
     \\usage: zinfer -m MODEL.gguf [options]
+    \\       zinfer quantize <in.gguf> <out.gguf> <type> [--imatrix PATH] [--fwht] [--no-pmm] [-t N] [-v]
+    \\       zinfer imatrix -m MODEL.gguf -f TEXT_PATH -o OUT.zimx [-c CTX] [--chunks N] [-t N] [--no-pin] [-v]
     \\
     \\  -p, --prompt TEXT     prompt text (special tokens like <|eot_id|> are parsed)
     \\  -f, --file PATH       read prompt from file (use '-' for stdin)
@@ -63,6 +68,8 @@ const usage =
     \\  --cache f16|q8_0|q4_0|q2_0|q2_k K/V cache format; q4_0 (3.6x),
     \\                        q2_k (4.6x hybrid 2b K / 4b V), q2_0 (6.4x)
     \\  --bench PP,TG         benchmark prompt processing of PP tokens and generation of TG tokens
+    \\  --perplexity          evaluate perplexity over -f PATH or -p TEXT
+    \\  --chunks N            max evaluation/imatrix chunks (0 = all)
     \\  --trace-layer N|all   print per-stage tensor stats (requires -Dtrace=true)
     \\  -v, --verbose         print model info
     \\
@@ -115,6 +122,8 @@ const Args = struct {
     load: model_mod.LoadOptions = .{},
     cache_type: model_mod.CacheType = .f16,
     bench: ?[2]usize = null,
+    perplexity: bool = false,
+    eval_chunks: usize = 0,
     trace_filter: trace.Filter = .off,
     verbose: bool = false,
 };
@@ -287,6 +296,10 @@ fn parseArgs(argv: []const [:0]const u8) Args {
             const tg = std.fmt.parseInt(usize, it.next() orelse "", 10) catch fail("--bench expects PP,TG", .{});
             if (it.next() != null) fail("--bench expects PP,TG", .{});
             a.bench = .{ pp, tg };
+        } else if (r.is(&.{"--perplexity"})) {
+            a.perplexity = true;
+        } else if (r.is(&.{"--chunks"})) {
+            a.eval_chunks = r.uint();
         } else if (r.is(&.{"--trace-layer"})) {
             const filter = trace.Filter.parse(r.str()) catch fail("bad --trace-layer value (expected N, all, or off)", .{});
             if (filter != .off and !trace.enabled) {
@@ -430,10 +443,165 @@ fn readChatLinePosix(in_buf: []u8) error{ StreamTooLong, Interrupted, ReadFailed
     }
 }
 
+fn runQuantizeSubcmd(gpa: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !void {
+    const q_usage =
+        \\usage: zinfer quantize <in.gguf> <out.gguf> <type> [options]
+        \\  types: f32, f16, q8_0, q6_k, q4_k_m, q4_k_s, q4_k, q4_0, q3_k_m, q3_k, q2_k
+        \\  --imatrix PATH   apply importance matrix (.zimx) weighted least-squares
+        \\  --fwht           apply offline QuaRot Hadamard rotation + RMSNorm folding
+        \\  --no-pmm         disable Kunchenko PMM variance/shift scale estimation
+        \\  -t, --threads N  worker threads (default: physical cores)
+        \\  -v, --verbose    print per-tensor RMSE diagnostics
+        \\
+    ;
+    var in_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var type_str: ?[]const u8 = null;
+    var imatrix_path: ?[]const u8 = null;
+    var fwht = false;
+    var use_pmm = true;
+    var threads: usize = 0;
+    var verbose = false;
+
+    var i: usize = 2;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            std.debug.print("{s}", .{q_usage});
+            return;
+        } else if (std.mem.eql(u8, arg, "--imatrix")) {
+            i += 1;
+            if (i >= argv.len) fail("missing path for --imatrix", .{});
+            imatrix_path = argv[i];
+        } else if (std.mem.eql(u8, arg, "--fwht")) {
+            fwht = true;
+        } else if (std.mem.eql(u8, arg, "--no-pmm")) {
+            use_pmm = false;
+        } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--threads")) {
+            i += 1;
+            if (i >= argv.len) fail("missing value for {s}", .{arg});
+            threads = std.fmt.parseInt(usize, argv[i], 10) catch fail("bad thread count '{s}'", .{argv[i]});
+        } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
+            verbose = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            fail("unknown quantize option '{s}'\n\n{s}", .{ arg, q_usage });
+        } else if (in_path == null) {
+            in_path = arg;
+        } else if (out_path == null) {
+            out_path = arg;
+        } else if (type_str == null) {
+            type_str = arg;
+        } else {
+            fail("unexpected positional argument '{s}'\n\n{s}", .{ arg, q_usage });
+        }
+    }
+
+    const inp = in_path orelse fail("{s}", .{q_usage});
+    const outp = out_path orelse fail("{s}", .{q_usage});
+    const ts = type_str orelse fail("{s}", .{q_usage});
+    const preset = quantize_cpu.Preset.parse(ts) orelse fail("unknown quantization type '{s}'\n\n{s}", .{ ts, q_usage });
+
+    const stats = try quantizer.quantizeModel(gpa, io, .{
+        .in_path = inp,
+        .out_path = outp,
+        .preset = preset,
+        .imatrix_path = imatrix_path,
+        .fwht = fwht,
+        .use_pmm = use_pmm,
+        .threads = threads,
+        .verbose = verbose,
+    });
+    const in_mb = @as(f64, @floatFromInt(stats.in_bytes)) / (1 << 20);
+    const out_mb = @as(f64, @floatFromInt(stats.out_bytes)) / (1 << 20);
+    const ratio = if (out_mb > 0.0) in_mb / out_mb else 1.0;
+    std.debug.print("quantize [{s}]: {d:.2} MB -> {d:.2} MB ({d:.2}x) | {d} tensors | avg_rel_rmse={d:.5} | pmm={s} fwht={s} (B={d}) imatrix={d} ({d:.0} ms)\n", .{
+        @tagName(preset),
+        in_mb,
+        out_mb,
+        ratio,
+        stats.n_tensors,
+        stats.avg_rel_rmse,
+        if (use_pmm) "on" else "off",
+        if (stats.fwht_applied) "on" else "off",
+        stats.fwht_block,
+        stats.imatrix_matched,
+        stats.elapsed_ms,
+    });
+}
+
+fn runImatrixSubcmd(gpa: std.mem.Allocator, io: std.Io, argv: []const [:0]const u8) !void {
+    const im_usage =
+        \\usage: zinfer imatrix -m MODEL.gguf -f TEXT_PATH -o OUT.zimx [-c CTX] [--chunks N] [-t N] [--no-pin] [-v]
+        \\
+    ;
+    var model_path: ?[]const u8 = null;
+    var text_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var ctx: usize = 512;
+    var chunks: usize = 64;
+    var threads: usize = 0;
+    var pin = true;
+    var verbose = false;
+
+    var i: usize = 2;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            std.debug.print("{s}", .{im_usage});
+            return;
+        } else if (std.mem.eql(u8, arg, "-m") or std.mem.eql(u8, arg, "--model")) {
+            i += 1;
+            if (i >= argv.len) fail("missing path for {s}", .{arg});
+            model_path = argv[i];
+        } else if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--file")) {
+            i += 1;
+            if (i >= argv.len) fail("missing path for {s}", .{arg});
+            text_path = argv[i];
+        } else if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) {
+            i += 1;
+            if (i >= argv.len) fail("missing path for {s}", .{arg});
+            out_path = argv[i];
+        } else if (std.mem.eql(u8, arg, "-c") or std.mem.eql(u8, arg, "--ctx")) {
+            i += 1;
+            if (i >= argv.len) fail("missing value for {s}", .{arg});
+            ctx = std.fmt.parseInt(usize, argv[i], 10) catch fail("bad ctx '{s}'", .{argv[i]});
+        } else if (std.mem.eql(u8, arg, "--chunks")) {
+            i += 1;
+            if (i >= argv.len) fail("missing value for --chunks", .{});
+            chunks = std.fmt.parseInt(usize, argv[i], 10) catch fail("bad chunks '{s}'", .{argv[i]});
+        } else if (std.mem.eql(u8, arg, "-t") or std.mem.eql(u8, arg, "--threads")) {
+            i += 1;
+            if (i >= argv.len) fail("missing value for {s}", .{arg});
+            threads = std.fmt.parseInt(usize, argv[i], 10) catch fail("bad thread count '{s}'", .{argv[i]});
+        } else if (std.mem.eql(u8, arg, "--no-pin")) {
+            pin = false;
+        } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--verbose")) {
+            verbose = true;
+        } else {
+            fail("unknown imatrix option '{s}'\n\n{s}", .{ arg, im_usage });
+        }
+    }
+
+    try eval_mod.collectImatrix(gpa, io, .{
+        .model_path = model_path orelse fail("{s}", .{im_usage}),
+        .text_path = text_path orelse fail("{s}", .{im_usage}),
+        .out_path = out_path orelse fail("{s}", .{im_usage}),
+        .ctx = ctx,
+        .chunks = chunks,
+        .threads = threads,
+        .pin = pin,
+        .verbose = verbose,
+    });
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = std.heap.smp_allocator;
     const io = init.io;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    if (argv.len > 1) {
+        if (std.mem.eql(u8, argv[1], "quantize")) return try runQuantizeSubcmd(gpa, io, argv);
+        if (std.mem.eql(u8, argv[1], "imatrix")) return try runImatrixSubcmd(gpa, io, argv);
+    }
     var args = parseArgs(argv);
 
     const nth = if (args.threads > 0) args.threads else model_mod.defaultThreads(io);
@@ -554,6 +722,25 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (args.bench) |b| return bench(gpa, io, &st, b[0], b[1]);
+    if (args.perplexity) {
+        const text = if (args.prompt_file) |p|
+            try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(64 << 20))
+        else
+            args.prompt orelse fail("--perplexity requires -f PATH or -p TEXT", .{});
+        defer if (args.prompt_file != null) gpa.free(text);
+        var ppl_toks: std.ArrayList(u32) = .empty;
+        defer ppl_toks.deinit(gpa);
+        try tok.encode(gpa, text, true, true, &ppl_toks);
+        const res = try eval_mod.computePerplexity(io, &st, ppl_toks.items, args.eval_chunks, args.verbose);
+        std.debug.print("PPL = {d:.4} +/- {d:.4} ({d} tokens, {d} chunks, {d:.1} ms)\n", .{
+            res.ppl,
+            res.std_err,
+            res.n_tokens,
+            res.n_chunks,
+            res.elapsed_ms,
+        });
+        return;
+    }
     if (args.server) {
         const model_name = std.fs.path.basename(args.model.?);
         return server_mod.run(gpa, io, &gen, .{
